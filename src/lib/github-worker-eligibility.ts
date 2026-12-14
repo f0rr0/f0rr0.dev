@@ -81,7 +81,13 @@ export const enrichmentDue = (now: Clock) =>
     and(
       eq(githubCommits.enrichmentState, "complete"),
       isNotNull(githubCommits.fileFactsPrunedAt),
-      sql`(${githubCommits.repositoryId}, ${githubCommits.sha}) in (select repository_id, sha from public.github_referenced_commits)`
+      // Keep the equality predicates inside EXISTS so PostgreSQL can probe
+      // each membership index instead of materializing all ref memberships.
+      sql`exists (
+        select 1 from public.github_referenced_commits r
+        where r.repository_id = ${githubCommits.repositoryId}
+          and r.sha = ${githubCommits.sha}
+      )`
     )
   );
 
