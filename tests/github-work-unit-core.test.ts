@@ -606,6 +606,45 @@ describe("deterministic GitHub work ownership", () => {
     expect(after.activityAt).toBe(replacement.logicalActivityAt);
   });
 
+  test("hydrating a PR preserves every unselected unit and matches a full rebuild", () => {
+    const first = change("a");
+    const second = change("b");
+    const pr = pullRequest("PR_hydrate", [logicalKeyFrom(first)]);
+    const input = {
+      changes: [first, second],
+      pullRequests: [pr],
+      refs: [
+        ref("refs/heads/main", [logicalKeyFrom(first), logicalKeyFrom(second)]),
+      ],
+      repositories: [repository()],
+      trackedAuthorUserIds: trackedIds,
+    };
+    const compact = projectGitHubWorkUnits(input);
+    const unchanged = compact.find((unit) => unit.kind === "canonical_day");
+    assert.ok(unchanged);
+    const hydrated = {
+      ...input,
+      pullRequests: [
+        {
+          ...pr,
+          netOutcome: {
+            complete: true,
+            files: [file("src/hydrated.ts", 2, 1)],
+            providerFileCapReached: false,
+          },
+        },
+      ],
+    };
+    const incremental = projectGitHubWorkUnits(hydrated, undefined, {
+      unchangedUnits: new Map([[unchanged.identityKey, unchanged]]),
+    });
+    expect(incremental).toEqual(projectGitHubWorkUnits(hydrated));
+    expect(incremental).not.toEqual(compact);
+    expect(incremental.find((unit) => unit.kind === "canonical_day")).toBe(
+      unchanged
+    );
+  });
+
   test("uses an explicitly cached outcome without conflating it with a missing cache entry", () => {
     const work = change("7");
     const key = logicalKeyFrom(work);

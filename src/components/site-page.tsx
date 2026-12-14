@@ -8,11 +8,23 @@ import { cn } from "@/lib/utils";
 interface SiteMainProps {
   children: ReactNode;
   className?: string;
+  githubVersion?: string;
+  codexVersion?: string;
+  feedRevision?: string;
 }
 
-export const SiteMain = ({ children, className }: Readonly<SiteMainProps>) => (
+export const SiteMain = ({
+  children,
+  className,
+  githubVersion,
+  codexVersion,
+  feedRevision,
+}: Readonly<SiteMainProps>) => (
   <main
     className={cn("site-container flex-1 pt-8 pb-12", className)}
+    data-github-version={githubVersion}
+    data-codex-version={codexVersion}
+    data-feed-revision={feedRevision}
     id="main-content"
   >
     {children}

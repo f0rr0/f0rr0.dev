@@ -7,7 +7,6 @@ import {
   eq,
   gte,
   inArray,
-  isNotNull,
   isNull,
   lte,
   or,
@@ -52,6 +51,13 @@ import {
 } from "@/lib/github-pull-request-store";
 import type { StoredPullRequestSnapshot } from "@/lib/github-pull-request-store";
 import { requestGitHubWorkUnitProjection } from "@/lib/github-work-unit-projection-state";
+import {
+  pushDue,
+  signalDue,
+  enrichmentDue,
+  discoveryDue,
+  pullRequestDue,
+} from "@/lib/github-worker-eligibility";
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 
@@ -284,19 +290,7 @@ export const claimGitHubPushObservations = async (
         and(
           inArray(githubPushObservations.account, [...activeAccounts]),
           githubPushObservationInWorkerScope(scope),
-          or(
-            and(
-              inArray(githubPushObservations.state, ["pending", "deferred"]),
-              or(
-                isNull(githubPushObservations.leaseUntil),
-                lte(githubPushObservations.leaseUntil, now)
-              )
-            ),
-            and(
-              eq(githubPushObservations.state, "processing"),
-              lte(githubPushObservations.leaseUntil, now)
-            )
-          )
+          pushDue(now)
         )
       )
       .orderBy(
@@ -534,24 +528,7 @@ export const claimGitHubCommitsForEnrichment = async (
         and(
           inArray(githubCommits.author, [...activeAccounts]),
           githubCommitInWorkerScope(scope),
-          or(
-            and(
-              eq(githubCommits.enrichmentState, "pending"),
-              or(
-                isNull(githubCommits.enrichmentLeaseUntil),
-                lte(githubCommits.enrichmentLeaseUntil, now)
-              )
-            ),
-            and(
-              eq(githubCommits.enrichmentState, "processing"),
-              lte(githubCommits.enrichmentLeaseUntil, now)
-            ),
-            and(
-              eq(githubCommits.enrichmentState, "complete"),
-              isNotNull(githubCommits.fileFactsPrunedAt),
-              sql`github_commit_evidence_needed(${githubCommits.repositoryId}, ${githubCommits.sha})`
-            )
-          )
+          enrichmentDue(now)
         )
       )
       .orderBy(
@@ -751,20 +728,7 @@ export const claimGitHubCommitsForPullRequestDiscovery = async (
         and(
           inArray(githubCommits.author, [...activeAccounts]),
           githubCommitInWorkerScope(scope),
-          eq(githubCommits.enrichmentState, "complete"),
-          or(
-            and(
-              eq(githubCommits.pullRequestDiscoveryState, "pending"),
-              or(
-                isNull(githubCommits.pullRequestDiscoveryLeaseUntil),
-                lte(githubCommits.pullRequestDiscoveryLeaseUntil, now)
-              )
-            ),
-            and(
-              eq(githubCommits.pullRequestDiscoveryState, "processing"),
-              lte(githubCommits.pullRequestDiscoveryLeaseUntil, now)
-            )
-          )
+          discoveryDue(now)
         )
       )
       .orderBy(
@@ -918,19 +882,7 @@ export const claimGitHubPullRequestSignals = async (
         and(
           inArray(githubPullRequestSignals.account, [...activeAccounts]),
           githubPullRequestSignalInWorkerScope(scope),
-          or(
-            and(
-              eq(githubPullRequestSignals.state, "pending"),
-              or(
-                isNull(githubPullRequestSignals.leaseUntil),
-                lte(githubPullRequestSignals.leaseUntil, now)
-              )
-            ),
-            and(
-              eq(githubPullRequestSignals.state, "processing"),
-              lte(githubPullRequestSignals.leaseUntil, now)
-            )
-          )
+          signalDue(now)
         )
       )
       .orderBy(
@@ -1197,12 +1149,7 @@ export const claimDueGitHubPullRequests = async (
         and(
           eq(githubPullRequests.account, account),
           githubPullRequestInWorkerScope(scope),
-          isNotNull(githubPullRequests.nextReconcileAt),
-          lte(githubPullRequests.nextReconcileAt, now),
-          or(
-            and(eq(githubPullRequests.state, "open"), ageCondition),
-            inArray(githubPullRequests.state, ["closed", "merged"])
-          )
+          pullRequestDue(now, ageCondition)
         )
       )
       .orderBy(

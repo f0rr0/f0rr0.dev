@@ -1,14 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 
-import * as nextCache from "next/cache";
-import * as nextServer from "next/server";
-
 import { tokenPreferences } from "../src/content/tokens";
 import * as database from "../src/db/client";
 import { buildTokenDetails } from "../src/lib/codex/analytics";
 import {
   getPublicCodexStats,
-  getPublicTokenDetails,
+  getPublicTokenPage,
   publishCodexStats,
 } from "../src/lib/codex/public-stats";
 import * as store from "../src/lib/codex/public-stats-store";
@@ -16,8 +13,9 @@ import {
   buildPublicCodexStats,
   createCodexAccountSnapshot,
 } from "../src/lib/codex/stats";
+import * as publication from "../src/lib/public-page-store";
 import { readRuntimeCache } from "../src/lib/runtime-cache";
-import { installRuntimeCache } from "./helpers";
+import { env, installRuntimeCache } from "./helpers";
 
 const today = new Date().toISOString().slice(0, 10);
 const now = new Date(`${today}T12:00:00Z`);
@@ -80,10 +78,9 @@ const restore = (state: ReturnType<typeof setup>) => {
 
 test("Codex publication skips unchanged revisions and notices token-detail backfills", async () => {
   const state = setup();
-  const invalidate = spyOn(nextCache, "revalidatePath").mockImplementation(
-    () => {}
-  );
-  const after = spyOn(nextServer, "after").mockImplementation(() => {});
+  const original = env.VERCEL_ENV;
+  env.VERCEL_ENV = "production";
+  const request = spyOn(publication, "requestPageRefresh").mockResolvedValue();
   try {
     await publishCodexStats(Date.now() + 10_000);
     for (const viewsRevision of ["9007199254740993", "9007199254740994"]) {
@@ -91,7 +88,9 @@ test("Codex publication skips unchanged revisions and notices token-detail backf
       state.body.mockResolvedValue({ ...initial, viewsRevision });
       await publishCodexStats(Date.now() + 10_000);
     }
-    expect(invalidate.mock.calls).toEqual([["/"], ["/tokens"]]);
+    const [[, versions]] = request.mock.calls;
+    expect(request.mock.calls[1][1]).toEqual(versions);
+    expect(request.mock.calls[2][1]).toEqual(versions);
     state.revision.mockResolvedValue({
       viewsRevision: "9007199254740995",
       historyRevision: "2",
@@ -110,11 +109,12 @@ test("Codex publication skips unchanged revisions and notices token-detail backf
       },
     });
     await publishCodexStats(Date.now() + 10_000);
-    expect(invalidate).toHaveBeenCalledTimes(4);
-    expect(after).toHaveBeenCalledTimes(2);
+    const [[, backfill]] = request.mock.calls.slice(-1);
+    expect(backfill["/"]).toBe(versions["/"]);
+    expect(backfill["/tokens"]).not.toBe(versions["/tokens"]);
   } finally {
-    invalidate.mockRestore();
-    after.mockRestore();
+    request.mockRestore();
+    env.VERCEL_ENV = original;
     restore(state);
   }
 });
@@ -123,7 +123,9 @@ test("views and token details share content; recent updates reuse history, backf
   const state = setup();
   try {
     expect(await getPublicCodexStats()).toEqual(initial.views.stats);
-    expect(await getPublicTokenDetails(7)).toEqual(initial.views.details[7]);
+    expect((await getPublicTokenPage()).data.weekDetails).toEqual(
+      initial.views.details[7]
+    );
     expect(state.body).toHaveBeenCalledTimes(1);
     expect(state.history).toHaveBeenCalledTimes(1);
     const recent = {

@@ -1,5 +1,10 @@
 import type { PublicActivityHead } from "@/lib/github-activity-types";
 
+export const activityPollDelay = (summarizing: boolean, attempts: number) => {
+  const limit = summarizing ? 12 : 3;
+  return attempts >= limit ? false : (summarizing ? 3 : 5) * 60_000;
+};
+
 const REVISION = /^(?:0|[1-9]\d*)$/u;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

@@ -101,6 +101,9 @@ export interface GitHubWorkUnitProjectionInput {
 }
 
 interface GitHubWorkUnitProjectionOptions {
+  // Valid only during hydration within the same transaction. The caller
+  // excludes selected units and invalidates this set if eligibility changes.
+  unchangedUnits?: ReadonlyMap<string, GitHubProjectedWorkUnit>;
   outcomeDigests?: ReadonlyMap<string, string | null>;
 }
 
@@ -849,20 +852,14 @@ const projectedUnitFrom = (
 };
 
 const mergedPullRequestsByFileFactsFrom = (
-  changes: readonly GitHubLogicalChange[],
-  ownership: GitHubWorkUnitOwnershipIndex,
-  trackedAuthorUserIds: ReadonlySet<string>
+  changes: readonly { change: GitHubLogicalChange; owner: GitHubWorkOwner }[]
 ) => {
   const result = new Map<string, Set<string>>();
-  for (const change of changes) {
+  for (const { change, owner } of changes) {
     if (change.fileFactsDigest === null) {
       continue;
     }
-    const owner = chooseOwnerFor(change, ownership, trackedAuthorUserIds);
-    if (
-      owner?.kind !== "pull_request" ||
-      owner.pullRequest.state !== "merged"
-    ) {
+    if (owner.kind !== "pull_request" || owner.pullRequest.state !== "merged") {
       continue;
     }
     const key = `${repositoryIdFrom(owner)}\0${change.fileFactsDigest}`;
@@ -913,15 +910,11 @@ export const projectGitHubWorkUnits = (
   >();
   const seenLogicalKeys = new Set<string>();
 
-  const eligibleChanges = input.changes.filter((change) =>
-    isEligibleGitHubWorkChange(change, input.trackedAuthorUserIds)
-  );
-  const mergedPullRequestByFileFacts = mergedPullRequestsByFileFactsFrom(
-    eligibleChanges,
-    ownership,
-    input.trackedAuthorUserIds
-  );
-  for (const change of eligibleChanges) {
+  const ownedChanges = [];
+  for (const change of input.changes) {
+    if (!isEligibleGitHubWorkChange(change, input.trackedAuthorUserIds)) {
+      continue;
+    }
     const logicalKey = githubLogicalChangeKey(
       change.logicalRepositoryId,
       change.logicalSha
@@ -932,9 +925,13 @@ export const projectGitHubWorkUnits = (
     seenLogicalKeys.add(logicalKey);
 
     const owner = chooseOwnerFor(change, ownership, input.trackedAuthorUserIds);
-    if (owner === null) {
-      continue;
+    if (owner !== null) {
+      ownedChanges.push({ change, owner });
     }
+  }
+  const mergedPullRequestByFileFacts =
+    mergedPullRequestsByFileFactsFrom(ownedChanges);
+  for (const { change, owner } of ownedChanges) {
     const repositoryId = repositoryIdFrom(owner);
     if (
       isEquivalentMergedPullRequestLanding(
@@ -963,15 +960,17 @@ export const projectGitHubWorkUnits = (
   }
 
   const projected: GitHubProjectedWorkUnit[] = [];
-  for (const group of grouped.values()) {
-    const unit = projectedUnitFrom(
-      group.owner,
-      group.repository,
-      group.changes,
-      input.trackedAuthorUserIds,
-      priorAnchors,
-      options.outcomeDigests
-    );
+  for (const [identityKey, group] of grouped) {
+    const unit =
+      options.unchangedUnits?.get(identityKey) ??
+      projectedUnitFrom(
+        group.owner,
+        group.repository,
+        group.changes,
+        input.trackedAuthorUserIds,
+        priorAnchors,
+        options.outcomeDigests
+      );
     if (unit !== null) {
       projected.push(unit);
     }

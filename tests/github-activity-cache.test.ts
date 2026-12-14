@@ -1,16 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
 
-import * as nextCache from "next/cache";
-import * as nextServer from "next/server";
-
 import {
   getInitialGitHubActivity,
   publishGitHubActivity,
 } from "../src/lib/github-activity-feed";
 import * as store from "../src/lib/github-activity-store";
 import type { PublicGitHubActivityPage } from "../src/lib/github-activity-types";
-import { readRuntimeCache } from "../src/lib/runtime-cache";
-import { installRuntimeCache } from "./helpers";
+import * as publication from "../src/lib/public-page-store";
+import { VISIBILITY_REVISION_KEY } from "../src/lib/public-page-versions";
+import { readRuntimeCache, writeRuntimeCache } from "../src/lib/runtime-cache";
+import { env, installRuntimeCache } from "./helpers";
 
 const page: PublicGitHubActivityPage = {
   days: [
@@ -60,10 +59,9 @@ const maskedDays = page.days.map((day) => ({
 
 test("cron and page readers share content while status, ordering and visibility revisions stay fresh", async () => {
   const cache = installRuntimeCache();
-  const invalidate = spyOn(nextCache, "revalidatePath").mockImplementation(
-    () => {}
-  );
-  const after = spyOn(nextServer, "after").mockImplementation(() => {});
+  const original = env.VERCEL_ENV;
+  env.VERCEL_ENV = "production";
+  const request = spyOn(publication, "requestPageRefresh").mockResolvedValue();
   const head = spyOn(store, "readPublicGitHubActivityHead").mockResolvedValue({
     etag: "head",
     head: page.head,
@@ -77,7 +75,8 @@ test("cron and page readers share content while status, ordering and visibility 
     expect(await getInitialGitHubActivity()).toEqual(page);
     await publishGitHubActivity(Date.now() + 10_000);
     await publishGitHubActivity(Date.now() + 10_000);
-    expect(invalidate.mock.calls).toEqual([["/"], ["/work"]]);
+    const [[, initial]] = request.mock.calls;
+    expect(request.mock.calls[1][1]).toEqual(initial);
     expect(body).toHaveBeenCalledTimes(1);
     const status = {
       ...page.head,
@@ -91,7 +90,7 @@ test("cron and page readers share content while status, ordering and visibility 
     });
     expect(await getInitialGitHubActivity()).toEqual({ ...page, head: status });
     await publishGitHubActivity(Date.now() + 10_000);
-    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[2][1]).toEqual(initial);
     expect(body).toHaveBeenCalledTimes(1);
     const masked = {
       ...page,
@@ -114,15 +113,18 @@ test("cron and page readers share content while status, ordering and visibility 
       expect(await getInitialGitHubActivity()).toEqual(next);
       await publishGitHubActivity(Date.now() + 10_000);
     }
-    expect(invalidate).toHaveBeenCalledTimes(6);
-    expect(after).toHaveBeenCalledTimes(3);
+    const [[, ordered], [, hidden]] = request.mock.calls.slice(-2);
+    expect(ordered["/"]).toBe(initial["/"]);
+    expect(ordered["/work"]).not.toBe(initial["/work"]);
+    expect(hidden["/"]).not.toBe(ordered["/"]);
+    expect(hidden["/work"]).not.toBe(ordered["/work"]);
     expect(body).toHaveBeenCalledTimes(3);
     head.mockRejectedValue(new Error("Database offline"));
     expect(await getInitialGitHubActivity()).toEqual(masked);
     expect(body).toHaveBeenCalledTimes(3);
   } finally {
-    invalidate.mockRestore();
-    after.mockRestore();
+    request.mockRestore();
+    env.VERCEL_ENV = original;
     head.mockRestore();
     body.mockRestore();
     cache.restore();
@@ -289,6 +291,29 @@ test("cache outages do not hide a healthy database page", async () => {
   } finally {
     head.mockRestore();
     body.mockRestore();
+    cache.restore();
+  }
+});
+
+test("an outage cannot restore a public fallback older than a known visibility change", async () => {
+  const cache = installRuntimeCache();
+  const head = spyOn(store, "readPublicGitHubActivityHead").mockResolvedValue({
+    etag: "public",
+    head: page.head,
+    orderingRevision: page.orderingRevision,
+  });
+  const body = spyOn(store, "readPublicGitHubActivityPage").mockResolvedValue(
+    page
+  );
+  try {
+    expect(await getInitialGitHubActivity()).toEqual(page);
+    await writeRuntimeCache(VISIBILITY_REVISION_KEY, "11");
+    head.mockRejectedValue(new Error("offline"));
+    body.mockRejectedValue(new Error("offline"));
+    expect(await getInitialGitHubActivity()).toBeNull();
+  } finally {
+    body.mockRestore();
+    head.mockRestore();
     cache.restore();
   }
 });

@@ -22,6 +22,10 @@ import { getInitialGitHubActivity } from "@/lib/github-activity-feed";
 import { getGitHubProfile } from "@/lib/github-profile";
 import type { GitHubProfile } from "@/lib/github-profile";
 import { buildPageMetadata } from "@/lib/page-metadata";
+import {
+  activityVersion,
+  tokenPreviewVersion,
+} from "@/lib/public-page-versions";
 import { getRequestDay } from "@/lib/server-time";
 
 export const metadata = buildPageMetadata(pages.home);
@@ -116,7 +120,15 @@ const Home = async () => {
   ]);
   return (
     <SiteShell currentPath={pages.home.path}>
-      <SiteMain>
+      <SiteMain
+        codexVersion={codexStats ? tokenPreviewVersion(codexStats) : undefined}
+        feedRevision={activity?.head.feedRevision}
+        githubVersion={
+          activity
+            ? activityVersion(activity, getRequestDay(), true)
+            : undefined
+        }
+      >
         <h1 className="sr-only">{resumeData.person.name}</h1>
         <p className="text-pretty">{homeIntroduction}</p>
 

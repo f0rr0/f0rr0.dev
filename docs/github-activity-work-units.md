@@ -279,14 +279,23 @@ Three inputs converge on the same durable worker queues:
   account. A complete inventory is refreshed daily; an incomplete or failed
   refresh may resume after 15 minutes, and explicit backfills may force it.
 
-Supabase Cron invokes:
+Supabase Cron checks these schedules.
 
 | Route                      | Schedule                              | Bound                                                                |
 | -------------------------- | ------------------------------------- | -------------------------------------------------------------------- |
 | `/api/cron/github-sync`    | every 5 minutes                       | 15-second request                                                    |
 | `/api/cron/github-worker`  | every 5 minutes, offset by 2 minutes  | 60-second request; default eight items per factual queue and one ref |
 | `/api/cron/github-summary` | every 3 minutes, if eligible          | 60-second request, at most one provider claim                        |
+| `/api/cron/public-pages`   | every minute, only for due pages      | 30-second request with a one-minute lease                            |
 | `/api/cron/github-refs`    | every 15 minutes, offset by 4 minutes | 15-second request; eight ref pages/repositories per account          |
+
+The Events job skips a slot when all accounts are paused or deferred. The
+factual worker runs at minute 02 UTC each hour for recovery. Other slots
+require due work, a pending projection, a policy change, active summary
+status or a feed revision that has not reached the page queue. The scheduler
+shares the claim conditions with the worker, which checks them again before
+taking leases. Pending summaries protect stored evidence from cleanup.
+Only current work, ref and PR memberships can request a pruned patch again.
 
 Before calling Vercel, Supabase checks for a claimable summary using the same
 UTC limits, historical allowance, and retry rules as the worker. Saved work
@@ -299,8 +308,14 @@ the projection and reconciling the minimal summary status. The separate summary
 worker may claim one provider request, with newer work staying ahead of older
 backlog. Webhooks shorten discovery, but they do not render a page directly;
 publication still waits for the bounded factual worker.
-Both workers check content and ordering revisions before invalidating and warming
-Home and Work. Rendered pages also expire after five minutes.
+Both workers queue changes to the latest visible day for Home and to the
+initial page, ordering or cursor for Work. Home also accepts token changes.
+The page job merges updates by path and warms changed pages at minutes
+09, 19, 29, 39, 49 and 59 UTC. Repository visibility changes supersede
+in-flight refreshes and bypass batching on the next minute tick. A failed
+warm, unmatched HTML or concurrent change leaves the page pending.
+Check `public_page_refreshes` for pending paths and lease expiry. Rendered
+pages also expire after five minutes.
 Timeline payloads are read from the current projection and are never held in a
 shared response cache.
 
@@ -362,12 +377,8 @@ has a current public evaluation, queued input, retry, or provider lease on the
 initial five-day page. Queued work does not report active summarization when the
 paid budget is exhausted; an already-started request remains active until it
 settles. The next worker reconciliation clears an expired abandoned lease.
-The UI renders only:
-
-- `Shaping the latest update` while that boolean is true;
-- `Updated … ago` (or `Activity is up to date`) otherwise; or
-- `Show latest work` when a newer feed revision is observed, changing to
-  `Showing latest work…` only while that refresh is pending.
+When a newer feed or ordering revision is available, the UI shows
+`Refresh work`. The control shows `Refreshing…` while the refresh is pending.
 
 Polling runs while the tab is visible, the browser is online, no refresh is
 pending, and the timeline is in view when the browser supports intersection
@@ -375,7 +386,7 @@ observation. A settled page checks every five minutes at most three times.
 While shaping summary work, it checks every three minutes, subject to a total cap
 of 12 requests. The private, revalidated endpoint supports ETags; polling budgets
 reset after a successful feed refresh. New content is never inserted while the
-reader is moving through the page; the reader chooses `Show latest work` to
+reader is moving through the page; the reader chooses `Refresh work` to
 refresh.
 
 ## Verification and tests

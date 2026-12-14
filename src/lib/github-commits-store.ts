@@ -38,6 +38,7 @@ import {
   upsertGitHubRepository,
 } from "@/lib/github-repository-store";
 import { requestGitHubWorkUnitProjection } from "@/lib/github-work-unit-projection-state";
+import { eventsDue } from "@/lib/github-worker-eligibility";
 
 export class CheckpointConflictError extends Error {
   constructor() {
@@ -132,7 +133,6 @@ export const beginGitHubEventPoll = async (
       .insert(githubAccountCheckpoints)
       .values({ account })
       .onConflictDoNothing({ target: githubAccountCheckpoints.account });
-    const minimumPreviousAttemptAt = new Date(attemptedAt.getTime() - 60_000);
     const selection = {
       eventsEtag: githubAccountCheckpoints.eventsEtag,
       eventsLastAttemptedAt: githubAccountCheckpoints.eventsLastAttemptedAt,
@@ -148,18 +148,7 @@ export const beginGitHubEventPoll = async (
       .where(
         and(
           eq(githubAccountCheckpoints.account, account),
-          eq(githubAccountCheckpoints.paused, false),
-          or(
-            isNull(githubAccountCheckpoints.eventsNextPollAt),
-            lte(githubAccountCheckpoints.eventsNextPollAt, attemptedAt)
-          ),
-          or(
-            isNull(githubAccountCheckpoints.eventsLastAttemptedAt),
-            lte(
-              githubAccountCheckpoints.eventsLastAttemptedAt,
-              minimumPreviousAttemptAt
-            )
-          )
+          eventsDue(attemptedAt)
         )
       )
       .returning(selection);

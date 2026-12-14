@@ -1504,3 +1504,16 @@ export const githubPublicFeedHead = pgTable(
     ),
   ]
 ).enableRLS();
+
+// One row per rendered path. Producers merge only their own fingerprint.
+export const publicPageRefreshes = pgTable("public_page_refreshes", {
+  path: text("path").primaryKey(),
+  versions: jsonb("versions")
+    .$type<Record<string, string>>()
+    .default({})
+    .notNull(),
+  pending: boolean("pending").default(true).notNull(),
+  urgent: boolean("urgent").default(false).notNull(),
+  leaseToken: uuid("lease_token"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+}).enableRLS();

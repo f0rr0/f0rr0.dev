@@ -1,0 +1,151 @@
+import {
+  and,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+
+import {
+  githubAccountCheckpoints,
+  githubCommits,
+  githubPullRequests,
+  githubPullRequestSignals,
+  githubPushObservations,
+  githubRefGenerations,
+  githubRepositoryRefs,
+} from "@/db/schema";
+
+// pg_cron uses the database clock. Workers repeat these checks with their
+// transaction's claim time before acquiring a lease.
+type Clock = Date | SQL;
+
+export const eventsDue = (now: Clock) => {
+  const checkpoint = githubAccountCheckpoints;
+  const previous =
+    now instanceof Date
+      ? new Date(now.getTime() - 60_000)
+      : sql`${now} - interval '1 minute'`;
+  return and(
+    eq(checkpoint.paused, false),
+    or(
+      isNull(checkpoint.eventsNextPollAt),
+      lte(checkpoint.eventsNextPollAt, now)
+    ),
+    or(
+      isNull(checkpoint.eventsLastAttemptedAt),
+      lte(checkpoint.eventsLastAttemptedAt, previous)
+    )
+  );
+};
+
+const queueDue = (
+  state: AnyPgColumn,
+  leaseUntil: AnyPgColumn,
+  now: Clock,
+  pending = ["pending"]
+) =>
+  or(
+    and(inArray(state, pending), or(isNull(leaseUntil), lte(leaseUntil, now))),
+    and(eq(state, "processing"), lte(leaseUntil, now))
+  );
+
+export const pushDue = (now: Clock) =>
+  queueDue(
+    githubPushObservations.state,
+    githubPushObservations.leaseUntil,
+    now,
+    ["pending", "deferred"]
+  );
+export const signalDue = (now: Clock) =>
+  queueDue(
+    githubPullRequestSignals.state,
+    githubPullRequestSignals.leaseUntil,
+    now
+  );
+
+export const enrichmentDue = (now: Clock) =>
+  or(
+    queueDue(
+      githubCommits.enrichmentState,
+      githubCommits.enrichmentLeaseUntil,
+      now
+    ),
+    and(
+      eq(githubCommits.enrichmentState, "complete"),
+      isNotNull(githubCommits.fileFactsPrunedAt),
+      sql`(${githubCommits.repositoryId}, ${githubCommits.sha}) in (select repository_id, sha from public.github_referenced_commits)`
+    )
+  );
+
+export const discoveryDue = (now: Clock) =>
+  and(
+    eq(githubCommits.enrichmentState, "complete"),
+    queueDue(
+      githubCommits.pullRequestDiscoveryState,
+      githubCommits.pullRequestDiscoveryLeaseUntil,
+      now
+    )
+  );
+
+export const pullRequestDue = (now: Clock, ageCondition?: SQL) =>
+  and(
+    isNotNull(githubPullRequests.nextReconcileAt),
+    lte(githubPullRequests.nextReconcileAt, now),
+    or(
+      and(eq(githubPullRequests.state, "open"), ageCondition),
+      inArray(githubPullRequests.state, ["closed", "merged"])
+    )
+  );
+
+export const availableLease = (now: Clock) =>
+  or(
+    isNull(githubRepositoryRefs.repairLeaseToken),
+    lte(githubRepositoryRefs.repairLeaseUntil, now)
+  );
+
+const desiredRefNeedsRepair = (coverageSinceAt: Clock | null) =>
+  or(
+    and(
+      eq(githubRepositoryRefs.active, true),
+      eq(githubRepositoryRefs.projectionRelevant, true),
+      or(
+        isNull(githubRefGenerations.headSha),
+        ne(githubRefGenerations.headSha, githubRepositoryRefs.headSha),
+        ne(
+          githubRefGenerations.branchLineageId,
+          githubRepositoryRefs.branchLineageId
+        ),
+        coverageSinceAt === null
+          ? undefined
+          : gt(githubRefGenerations.coverageSinceAt, coverageSinceAt)
+      )
+    ),
+    and(
+      eq(githubRepositoryRefs.active, false),
+      isNotNull(githubRefGenerations.headSha)
+    )
+  );
+
+export const eligibleRefRepair = (input: {
+  activeRepairsEnabled: boolean;
+  coverageSinceAt: Clock | null;
+  repositoryId?: string | null;
+}) =>
+  and(
+    eq(githubRepositoryRefs.kind, "head"),
+    desiredRefNeedsRepair(input.coverageSinceAt),
+    input.activeRepairsEnabled
+      ? undefined
+      : eq(githubRepositoryRefs.active, false),
+    input.repositoryId === undefined || input.repositoryId === null
+      ? undefined
+      : eq(githubRepositoryRefs.repositoryId, input.repositoryId)
+  );
