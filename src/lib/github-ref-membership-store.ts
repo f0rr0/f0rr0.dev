@@ -1,18 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  isNotNull,
-  isNull,
-  lte,
-  ne,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 
 import { getDatabase } from "@/db/client";
 import {
@@ -34,6 +22,10 @@ import {
 } from "@/lib/github-commits-core";
 import type { TrackedGitHubAccount } from "@/lib/github-commits-core";
 import { requestGitHubProjectionAfterRefRepair } from "@/lib/github-work-unit-projection-state";
+import {
+  availableLease,
+  eligibleRefRepair,
+} from "@/lib/github-worker-eligibility";
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 const SHA = /^[a-f0-9]{40}$/u;
@@ -90,51 +82,6 @@ const repairIdentity = (repair: GitHubRefRepairIdentity) =>
     eq(githubRepositoryRefs.refName, repair.refName),
     eq(githubRepositoryRefs.kind, "head"),
     eq(githubRepositoryRefs.repairLeaseToken, repair.leaseToken)
-  );
-
-const availableLease = (now: Date) =>
-  or(
-    isNull(githubRepositoryRefs.repairLeaseToken),
-    lte(githubRepositoryRefs.repairLeaseUntil, now)
-  );
-
-const desiredRefNeedsRepair = (coverageSinceAt: Date | null) =>
-  or(
-    and(
-      eq(githubRepositoryRefs.active, true),
-      eq(githubRepositoryRefs.projectionRelevant, true),
-      or(
-        isNull(githubRefGenerations.headSha),
-        ne(githubRefGenerations.headSha, githubRepositoryRefs.headSha),
-        ne(
-          githubRefGenerations.branchLineageId,
-          githubRepositoryRefs.branchLineageId
-        ),
-        coverageSinceAt === null
-          ? undefined
-          : gt(githubRefGenerations.coverageSinceAt, coverageSinceAt)
-      )
-    ),
-    and(
-      eq(githubRepositoryRefs.active, false),
-      isNotNull(githubRefGenerations.headSha)
-    )
-  );
-
-const eligibleRefRepair = (input: {
-  activeRepairsEnabled: boolean;
-  coverageSinceAt: Date | null;
-  repositoryId?: string | null;
-}) =>
-  and(
-    eq(githubRepositoryRefs.kind, "head"),
-    desiredRefNeedsRepair(input.coverageSinceAt),
-    input.activeRepairsEnabled
-      ? undefined
-      : eq(githubRepositoryRefs.active, false),
-    input.repositoryId === undefined || input.repositoryId === null
-      ? undefined
-      : eq(githubRepositoryRefs.repositoryId, input.repositoryId)
   );
 
 const validLimit = (limit: number) => {

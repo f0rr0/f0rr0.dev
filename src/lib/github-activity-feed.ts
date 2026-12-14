@@ -7,10 +7,14 @@ import {
 } from "@/lib/github-activity-store";
 import type { PublicGitHubActivityPage } from "@/lib/github-activity-types";
 import { reportOperationalError } from "@/lib/operational-error";
+import {
+  activityVersion,
+  VISIBILITY_REVISION_KEY,
+} from "@/lib/public-page-versions";
 import { readPublicSnapshot } from "@/lib/public-snapshot";
 import { readRuntimeCache, writeRuntimeCache } from "@/lib/runtime-cache";
 import { getRequestDay } from "@/lib/server-time";
-import { publishPublicPages } from "@/lib/warm-public-pages";
+import { preparePageRefresh } from "@/lib/warm-public-pages";
 
 const FALLBACK_KEY = "public-github-activity-fallback-v3";
 const contentKey = (
@@ -31,8 +35,10 @@ export const getInitialGitHubActivity = async () => {
       null,
       PUBLIC_GITHUB_ACTIVITY_DAY_PAGE_SIZE
     ));
+  let observedFeed: string | undefined;
   const healthyRead = (async () => {
     const live = await readPublicGitHubActivityHead();
+    observedFeed = live.head.feedRevision;
     const [versioned, fallback] = await Promise.all([
       readRuntimeCache<PublicGitHubActivityPage>(contentKey(live)),
       fallbackRead,
@@ -68,8 +74,14 @@ export const getInitialGitHubActivity = async () => {
     return page;
   } catch (error) {
     reportOperationalError("github_activity_initial", error);
-    const fallback = await fallbackRead;
-    if (fallback !== null) {
+    const [fallback, visibility] = await Promise.all([
+      fallbackRead,
+      readRuntimeCache<string>(VISIBILITY_REVISION_KEY),
+    ]);
+    const currentEnough = (page: PublicGitHubActivityPage) =>
+      BigInt(page.head.feedRevision) >= BigInt(observedFeed ?? "0") &&
+      BigInt(page.head.feedRevision) >= BigInt(visibility ?? "0");
+    if (fallback !== null && currentEnough(fallback)) {
       return fallback;
     }
     // A timeout leaves the original read running. Reuse it instead of downloading
@@ -77,10 +89,13 @@ export const getInitialGitHubActivity = async () => {
     try {
       const page = await healthyRead;
       await cacheWrites;
-      return page;
+      return currentEnough(page) ? page : null;
     } catch {
       try {
         const page = await readBody();
+        if (!currentEnough(page)) {
+          return null;
+        }
         await writeRuntimeCache(FALLBACK_KEY, page);
         return page;
       } catch {
@@ -100,13 +115,21 @@ export const getGitHubActivityHead = async () =>
   await readPublicGitHubActivityHead();
 
 export const publishGitHubActivity = async (deadlineAt: number) => {
-  await publishPublicPages(
-    ["/", "/work"],
+  await preparePageRefresh(
+    "github",
     async () => {
       const page = await getInitialGitHubActivity();
-      return page === null
-        ? null
-        : [getRequestDay(), page.head.feedRevision, page.orderingRevision];
+      if (page === null) {
+        return null;
+      }
+      const today = getRequestDay();
+      return {
+        revision: page.head.feedRevision,
+        versions: {
+          "/": activityVersion(page, today, true),
+          "/work": activityVersion(page, today, false),
+        },
+      };
     },
     deadlineAt
   );

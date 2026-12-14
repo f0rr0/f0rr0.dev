@@ -21,6 +21,7 @@ import {
 import type { ReactNode } from "react";
 
 import {
+  activityPollDelay,
   hasNewPublicActivity,
   fetchPublicActivityHead,
 } from "@/lib/github-activity-status";
@@ -144,21 +145,45 @@ export const GitHubActivityStatus = ({
     refreshCompletion,
     refreshLatest,
   } = useGitHubActivityLive();
+  const status = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const target = status.current;
+    let observer: IntersectionObserver | undefined;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+    } else if (target !== null) {
+      observer = new IntersectionObserver(([entry]) => {
+        setInView(entry.isIntersecting);
+      });
+      observer.observe(target.closest("#timeline") ?? target);
+    }
+    return () => {
+      observer?.disconnect();
+    };
+  }, []);
   const { data: head, dataUpdatedAt } = useQuery({
     queryKey: ["github-activity-head", initialHead.revision],
     initialData: initialHead,
-    staleTime: 60_000,
-    refetchInterval: 60_000,
-    retry: 1,
+    staleTime: Infinity,
+    enabled: inView && !latestAvailable && !isRefreshing,
+    refetchInterval: ({ state }) =>
+      activityPollDelay(
+        state.data?.summarizing ?? initialHead.summarizing,
+        state.dataUpdateCount + state.errorUpdateCount
+      ),
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
     queryFn: async ({ signal }) =>
       await fetchPublicActivityHead(initialHead, signal),
   });
 
   const onPoll = useEffectEvent(() => {
-    // A refresh can serve stale cached data. Retry after the next successful poll.
+    // Keep the reader’s place until they choose to refresh.
     if (hasNewPublicActivity(head, feedRevision, orderingRevision)) {
       markLatestAvailable();
-      refreshLatest();
     }
   });
 
@@ -169,7 +194,7 @@ export const GitHubActivityStatus = ({
   }, [dataUpdatedAt]);
 
   return (
-    <div id="github-activity-status">
+    <div id="github-activity-status" ref={status}>
       <button
         className="site-text-link text-muted-foreground hover:text-foreground focus-visible:outline-ring inline-flex min-h-11 w-24 items-center justify-end gap-1.5 rounded-sm text-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 disabled:pointer-events-none disabled:opacity-50"
         style={{ visibility: latestAvailable ? "visible" : "hidden" }}

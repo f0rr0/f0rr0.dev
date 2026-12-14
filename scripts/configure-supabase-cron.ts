@@ -26,7 +26,12 @@ import {
   claimableSummaryAt,
   summaryCapacityAt,
 } from "../src/lib/github-summary-eligibility";
+import { refreshDue } from "../src/lib/public-page-store";
 import { productionSiteOrigin } from "../src/lib/site-url";
+import {
+  eventsDispatchCondition,
+  workerDispatchCondition,
+} from "./github-worker-dispatch";
 import { shouldApplyProductionMigrations } from "./migrate-production-database";
 
 const SECRET_DESCRIPTION = "Vercel cron configuration";
@@ -34,6 +39,7 @@ const SECRET_NAME = "github_sync_bearer_secret";
 const URL_NAME = "github_sync_url";
 const HEAD_REFS_URL_NAME = "github_head_refs_url";
 const SUMMARY_URL_NAME = "github_summary_url";
+const PAGES_URL_NAME = "public_pages_url";
 const WORKER_URL_NAME = "github_worker_url";
 const CODEX_STATS_URL_NAME = "codex_stats_url";
 const CODEX_STATS_JOB_NAME = "codex-stats-every-fifteen-minutes";
@@ -81,6 +87,7 @@ export const supabaseCronUrlsFrom = (configuredSiteUrl: string) => {
   );
   return {
     codexStats: new URL("/api/cron/codex-stats", siteUrl).toString(),
+    pages: new URL("/api/cron/public-pages", siteUrl).toString(),
     events,
     headRefs: headRefs.toString(),
     summary: new URL("/api/cron/github-summary", siteUrl).toString(),
@@ -129,7 +136,27 @@ export const summaryDispatchCondition = (now: SQL = sql`now()`) => {
         on ${githubWorkUnitSummaryAttempts.workUnitId} = ${githubWorkUnits.id}
       where capacity.available and ${claimableSummaryAt(now, sql`capacity.historical`)}
     )`;
-  return new PgDialect().sqlToQuery(condition.inlineParams()).sql;
+  return condition;
+};
+
+const dispatchCondition = (urlSecretName: string) => {
+  switch (urlSecretName) {
+    case URL_NAME: {
+      return eventsDispatchCondition();
+    }
+    case WORKER_URL_NAME: {
+      return workerDispatchCondition();
+    }
+    case SUMMARY_URL_NAME: {
+      return summaryDispatchCondition();
+    }
+    case PAGES_URL_NAME: {
+      return sql`exists(select 1 from public.public_page_refreshes where ${refreshDue()})`;
+    }
+    default: {
+      return sql`true`;
+    }
+  }
 };
 
 const cronHttpPostCommand = (
@@ -153,11 +180,7 @@ const cronHttpPostCommand = (
     body := jsonb_build_object('source', 'supabase-cron'),
     timeout_milliseconds := ${String(timeoutMilliseconds)}
   ) as request_id
-  ${
-    urlSecretName === SUMMARY_URL_NAME
-      ? `where ${summaryDispatchCondition()}`
-      : ""
-  }
+  where ${new PgDialect().sqlToQuery(dispatchCondition(urlSecretName).inlineParams()).sql}
 `;
 
 export const supabaseCronJobsFrom = (
@@ -195,6 +218,14 @@ export const supabaseCronJobsFrom = (
       url: urls.summary,
       timeout: GITHUB_WORKER_HTTP_TIMEOUT_MS,
       enabled: Boolean(environment.OPENAI_API_KEY?.trim()),
+    },
+    {
+      name: "public-page-refresh",
+      schedule: "* * * * *",
+      urlName: PAGES_URL_NAME,
+      url: urls.pages,
+      timeout: 30_000,
+      enabled: true,
     },
     {
       name: CODEX_STATS_JOB_NAME,

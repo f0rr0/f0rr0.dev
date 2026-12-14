@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { unstable_cache } from "next/cache";
 import { cache } from "react";
 import readingTime from "reading-time";
 import { z } from "zod";
@@ -244,7 +245,7 @@ export const findMetadataImageAsset = async (
   return null;
 };
 
-export const getBlogPosts = cache(async (): Promise<BlogPost[]> => {
+const readBlogIndex = async () => {
   const entries = await collectEntries();
 
   const posts = await Promise.all(
@@ -254,26 +255,44 @@ export const getBlogPosts = cache(async (): Promise<BlogPost[]> => {
       }>(importPath);
       const metadata = parseBlogPostMetadata(mod.metadata);
       const stats = await getPostStats(importPath);
-      const date = toDate(metadata.date, slug);
-      const updatedAt =
-        metadata.updated === undefined
-          ? undefined
-          : toDate(metadata.updated, slug);
-
       return {
-        date,
         importPath,
         metadata,
         readingTime: stats.readingTime,
         slug,
-        updatedAt,
         wordCount: stats.wordCount,
       };
     })
   );
 
+  return posts.filter(
+    (post) => shouldShowDraftPosts || post.metadata.draft !== true
+  );
+};
+
+// MDX is immutable within a deployment. Static writing routes populate the
+// index at build time so homepage regeneration need not import every post.
+const deployment = process.env.VERCEL_DEPLOYMENT_ID;
+const getBlogIndex =
+  env.VERCEL_ENV === "production" &&
+  deployment !== undefined &&
+  deployment !== ""
+    ? unstable_cache(readBlogIndex, ["blog-index", deployment], {
+        revalidate: false,
+      })
+    : readBlogIndex;
+
+export const getBlogPosts = cache(async (): Promise<BlogPost[]> => {
+  const posts = await getBlogIndex();
   return posts
-    .filter((post) => shouldShowDraftPosts || post.metadata.draft !== true)
+    .map((post) => ({
+      ...post,
+      date: toDate(post.metadata.date, post.slug),
+      updatedAt:
+        post.metadata.updated === undefined
+          ? undefined
+          : toDate(post.metadata.updated, post.slug),
+    }))
     .toSorted((a, b) => b.date.getTime() - a.date.getTime());
 });
 

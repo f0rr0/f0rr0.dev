@@ -1275,6 +1275,22 @@ const loadProjectionSnapshot = async (
       ([identityKey]) => !selectedSummaryIdentities.has(identityKey)
     )
   );
+  // Hydration only replaces file evidence for the selected owners. Missing
+  // evidence can change eligibility and merged-landing suppression, in which
+  // case rebuild every group. Never reuse results across snapshots.
+  const unchangedUnits =
+    selectedSummaryEvaluations.length > 0 &&
+    input.changes.every(
+      (change, index) =>
+        change === compactInput.changes[index] ||
+        isEligibleGitHubWorkChange(change, input.trackedAuthorUserIds)
+    )
+      ? new Map(
+          compactUnits
+            .filter((unit) => !selectedSummaryIdentities.has(unit.identityKey))
+            .map((unit) => [unit.identityKey, unit])
+        )
+      : undefined;
   const ownership =
     selectedSummaryEvaluations.length === 0
       ? compactOwnership
@@ -1282,7 +1298,10 @@ const loadProjectionSnapshot = async (
   const units =
     selectedSummaryEvaluations.length === 0
       ? compactUnits
-      : projectGitHubWorkUnits(input, ownership, { outcomeDigests });
+      : projectGitHubWorkUnits(input, ownership, {
+          outcomeDigests,
+          unchangedUnits,
+        });
   const excludedChanges = excludedChangesFrom(input, units, ownership);
   const issueRows = await transaction
     .selectDistinct({

@@ -15,7 +15,7 @@ import {
 import type { AnalyticsSnapshot } from "../src/lib/codex/analytics";
 import {
   getPublicCodexStats,
-  getPublicTokenDetails,
+  getPublicTokenPage,
 } from "../src/lib/codex/public-stats";
 import { mockFetch } from "./helpers";
 
@@ -74,9 +74,12 @@ test("disabled public tokens return no data before consulting the database", asy
   try {
     tokenPreferences.enabled = false;
     expect(await getPublicCodexStats()).toBeNull();
-    for (const days of [7, 30, 365]) {
-      expect(await getPublicTokenDetails(days)).toBeNull();
-    }
+    expect((await getPublicTokenPage()).data).toEqual({
+      stats: null,
+      details: null,
+      weekDetails: null,
+      historyDetails: null,
+    });
     expect(configured).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   } finally {

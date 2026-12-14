@@ -49,7 +49,9 @@ beforeEach(async () => {
 });
 
 const dispatchAt = async (instant: string) => {
-  const predicate = summaryDispatchCondition(sql`${instant}::timestamptz`);
+  const predicate = new PgDialect().sqlToQuery(
+    summaryDispatchCondition(sql`${instant}::timestamptz`).inlineParams()
+  ).sql;
   const result = await db.query(`select 1 where ${predicate}`);
   return result.rows.length === 1;
 };

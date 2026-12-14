@@ -3,6 +3,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { POST as syncTokens } from "../src/app/api/cron/codex-stats/route";
 import { POST as summarizeWork } from "../src/app/api/cron/github-summary/route";
 import { POST as syncWork } from "../src/app/api/cron/github-worker/route";
+import { POST as flushPages } from "../src/app/api/cron/public-pages/route";
 import * as tokenViews from "../src/lib/codex/public-stats";
 import * as tokenSync from "../src/lib/codex/sync";
 import * as workViews from "../src/lib/github-activity-feed";
@@ -44,7 +45,7 @@ test("cron authentication rejects missing, wrong and unconfigured secrets before
       ["short", "Bearer short"],
     ]) {
       env.CRON_SECRET = configured;
-      for (const handler of [syncTokens, syncWork, summarizeWork]) {
+      for (const handler of [syncTokens, syncWork, summarizeWork, flushPages]) {
         const response = await handler(
           new Request("https://example.com/api/cron/test", {
             method: "POST",

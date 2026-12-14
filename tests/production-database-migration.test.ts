@@ -51,6 +51,7 @@ describe("production Supabase cron URLs", () => {
   test("builds every bounded production endpoint from the site URL", () => {
     expect(supabaseCronUrlsFrom("https://project.example")).toEqual({
       codexStats: "https://project.example/api/cron/codex-stats",
+      pages: "https://project.example/api/cron/public-pages",
       events: "https://project.example/api/cron/github-sync",
       headRefs: "https://project.example/api/cron/github-refs?repositories=8",
       summary: "https://project.example/api/cron/github-summary",
@@ -74,23 +75,25 @@ test("schedules only configured services while retaining disabled jobs for clean
   const environment = { VERCEL_PROJECT_PRODUCTION_URL: "example.vercel.app" };
   expect(enabledNames(environment)).toEqual([
     "github-activity-worker-every-five-minutes",
+    "public-page-refresh",
   ]);
   expect(enabledNames(environment, true)).toEqual([
     "github-activity-worker-every-five-minutes",
+    "public-page-refresh",
     "codex-stats-every-fifteen-minutes",
   ]);
   expect(
     enabledNames({ ...environment, OPENAI_API_KEY: "test-key" })
-  ).toHaveLength(2);
+  ).toHaveLength(3);
   const github = {
     ...environment,
     GITHUB_TOKENS: JSON.stringify({ f0rr0: "test-token" }),
   };
-  expect(enabledNames(github)).toHaveLength(3);
+  expect(enabledNames(github)).toHaveLength(4);
   expect(
     enabledNames({ ...github, OPENAI_API_KEY: "test-key" }, true)
-  ).toHaveLength(5);
-  expect(supabaseCronJobsFrom(environment, false)).toHaveLength(5);
+  ).toHaveLength(6);
+  expect(supabaseCronJobsFrom(environment, false)).toHaveLength(6);
   for (const job of supabaseCronJobsFrom(github, true)) {
     expect(new URL(job.url).origin).toBe("https://example.vercel.app");
   }

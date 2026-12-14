@@ -10,9 +10,13 @@ import {
 } from "@/lib/codex/public-stats-store";
 import type { ClosedCodexHistory } from "@/lib/codex/public-stats-store";
 import { reportOperationalError } from "@/lib/operational-error";
+import {
+  tokenDetailsVersion,
+  tokenPreviewVersion,
+} from "@/lib/public-page-versions";
 import { readPublicSnapshot } from "@/lib/public-snapshot";
 import { readRuntimeCache, writeRuntimeCache } from "@/lib/runtime-cache";
-import { publishPublicPages } from "@/lib/warm-public-pages";
+import { preparePageRefresh } from "@/lib/warm-public-pages";
 
 type PublicViews = Awaited<ReturnType<typeof readCodexPublicViews>>;
 const preferencesKey = JSON.stringify(tokenPreferences);
@@ -85,7 +89,7 @@ const getViews = cache(async () => {
     ) {
       cacheWrites.push(writeRuntimeCache(fallbackKey, value));
     }
-    return value.views;
+    return value;
   })();
   try {
     const views = await readPublicSnapshot(async () => await healthyRead);
@@ -96,7 +100,7 @@ const getViews = cache(async () => {
     reportOperationalError("public_codex_stats", error);
     const fallback = await fallbackRead;
     if (fallback !== null) {
-      return fallback.views;
+      return fallback;
     }
     try {
       // Keep a cold timeout on the same history/body read already in flight.
@@ -107,7 +111,7 @@ const getViews = cache(async () => {
       try {
         const value = await readBody();
         await writeRuntimeCache(fallbackKey, value);
-        return value.views;
+        return value;
       } catch {
         return null;
       }
@@ -116,10 +120,45 @@ const getViews = cache(async () => {
 });
 
 export const getPublicCodexStats = async () =>
-  (await getViews())?.stats ?? null;
-export const getPublicTokenDetails = async (days: number) =>
-  (await getViews())?.details[days] ?? null;
+  (await getViews())?.views.stats ?? null;
+const tokenPageFrom = (snapshot: PublicViews | null) => {
+  const views = snapshot?.views;
+  const data = {
+    stats: views?.stats ?? null,
+    weekDetails: views?.details[7] ?? null,
+    details: views?.details[30] ?? null,
+    historyDetails:
+      tokenPreferences.historyDays > 30
+        ? (views?.details[tokenPreferences.historyDays] ?? null)
+        : null,
+  };
+  return { data, version: tokenDetailsVersion(data) };
+};
+
+export const getPublicTokenPage = async () => tokenPageFrom(await getViews());
 
 export const publishCodexStats = async (deadlineAt: number) => {
-  await publishPublicPages(["/", "/tokens"], getViews, deadlineAt);
+  await preparePageRefresh(
+    "codex",
+    async () => {
+      const snapshot = await getViews();
+      if (snapshot === null) {
+        return null;
+      }
+      const {
+        data: { stats },
+        version,
+      } = tokenPageFrom(snapshot);
+      return {
+        revision: snapshot.viewsRevision,
+        versions: {
+          ...(tokenPreferences.homepagePreview && stats !== null
+            ? { "/": tokenPreviewVersion(stats) }
+            : {}),
+          "/tokens": version,
+        },
+      };
+    },
+    deadlineAt
+  );
 };

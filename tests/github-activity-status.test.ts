@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import assert from "node:assert/strict";
 
 import {
+  activityPollDelay,
   comparePublicActivityRevisions,
   fetchPublicActivityHead,
   hasNewPublicActivity,
@@ -17,6 +18,13 @@ const settledHead = {
 };
 
 describe("public GitHub activity status", () => {
+  test("caps both successful and failed polls and slows down settled feeds", () => {
+    expect(activityPollDelay(false, 2)).toBe(300_000);
+    expect(activityPollDelay(false, 3)).toBe(false);
+    expect(activityPollDelay(true, 11)).toBe(180_000);
+    expect(activityPollDelay(true, 12)).toBe(false);
+  });
+
   test("accepts only the complete canonical public head", () => {
     expect(publicActivityHeadFrom(settledHead)).toEqual(settledHead);
     for (const invalid of [
