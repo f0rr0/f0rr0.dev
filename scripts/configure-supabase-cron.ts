@@ -1,9 +1,16 @@
+import { sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { Client } from "pg";
 
 import {
   administrationDatabaseUrl,
   postgresConnectionOptions,
 } from "../src/db/connection";
+import {
+  githubWorkUnitSummaryAttempts,
+  githubWorkUnits,
+} from "../src/db/schema";
 import { env } from "../src/env";
 import { githubTokensFrom } from "../src/lib/github-accounts";
 import {
@@ -15,6 +22,10 @@ import {
   GITHUB_WORKER_HTTP_TIMEOUT_MS,
   GITHUB_WORKER_CRON_JOB,
 } from "../src/lib/github-cron-config";
+import {
+  claimableSummaryAt,
+  summaryCapacityAt,
+} from "../src/lib/github-summary-eligibility";
 import { productionSiteOrigin } from "../src/lib/site-url";
 import { shouldApplyProductionMigrations } from "./migrate-production-database";
 
@@ -104,6 +115,23 @@ const upsertVaultSecret = async (
       ]));
 };
 
+// pg_cron stores a standalone command. Only inline application constants,
+// leaving the clock and usage counters to be read at each scheduled run.
+export const summaryDispatchCondition = (now: SQL = sql`now()`) => {
+  const condition = sql`
+    exists (
+      select 1 from public.${githubWorkUnitSummaryAttempts}
+      where state = 'processing' and lease_until <= ${now}
+    ) or exists (
+      select 1 from (${summaryCapacityAt(now)}) capacity
+      cross join public.${githubWorkUnitSummaryAttempts}
+      left join public.${githubWorkUnits}
+        on ${githubWorkUnitSummaryAttempts.workUnitId} = ${githubWorkUnits.id}
+      where capacity.available and ${claimableSummaryAt(now, sql`capacity.historical`)}
+    )`;
+  return new PgDialect().sqlToQuery(condition.inlineParams()).sql;
+};
+
 const cronHttpPostCommand = (
   urlSecretName: string,
   timeoutMilliseconds = GITHUB_CRON_EXECUTION_DURATION_MS
@@ -127,12 +155,7 @@ const cronHttpPostCommand = (
   ) as request_id
   ${
     urlSecretName === SUMMARY_URL_NAME
-      ? `where exists (
-          select 1 from public.github_work_unit_summary_attempts
-          where (state in ('pending', 'retryable') and request_payload is not null
-                 and debounce_until <= now())
-             or (state = 'processing' and lease_until <= now())
-        )`
+      ? `where ${summaryDispatchCondition()}`
       : ""
   }
 `;
