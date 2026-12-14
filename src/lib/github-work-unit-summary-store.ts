@@ -4,12 +4,10 @@ import {
   and,
   desc,
   eq,
-  gte,
   gt,
   inArray,
   isNotNull,
   lt,
-  lte,
   or,
   sql,
 } from "drizzle-orm";
@@ -31,7 +29,11 @@ import {
   PUBLIC_GITHUB_ACTIVITY_DAY_PAGE_SIZE,
 } from "@/lib/github-activity-store";
 import { TRACKED_GITHUB_USER_IDS } from "@/lib/github-commits-core";
-import { GITHUB_SUMMARY_REQUEST_BUDGET } from "@/lib/github-cron-config";
+import {
+  claimableSummaryAt,
+  MAXIMUM_STARTED_REQUESTS,
+  summaryCapacityAt,
+} from "@/lib/github-summary-eligibility";
 import { acquireGitHubWorkUnitProjectionLock } from "@/lib/github-work-unit-projection-state";
 import {
   decodeGitHubWorkUnitSummary,
@@ -43,9 +45,6 @@ import type { GitHubWorkUnitSummaryProviderResult } from "@/lib/github-work-unit
 const SUMMARY_CLAIM_LOCK = "github-work-unit-summary-claim-v1";
 const DEFAULT_LEASE_DURATION_MS = 90_000;
 const MAXIMUM_LEASE_DURATION_MS = 15 * 60_000;
-const MAXIMUM_STARTED_REQUESTS = 2;
-const MAXIMUM_DAILY_STARTED_REQUESTS = GITHUB_SUMMARY_REQUEST_BUDGET.daily;
-const MAXIMUM_MONTHLY_STARTED_REQUESTS = GITHUB_SUMMARY_REQUEST_BUDGET.monthly;
 const DIGEST = /^[a-f0-9]{64}$/u;
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -302,15 +301,6 @@ const reuseAcceptedSummaries = async (
   return new Set(reusable.map((row) => row.activity_day));
 };
 
-const savedAttemptExists = sql<boolean>`exists (
-  select 1 from ${githubActivitySnapshots} s
-  where s.work_unit_id = ${githubWorkUnitSummaryAttempts.workUnitId}
-    and s.outcome_digest = ${githubWorkUnitSummaryAttempts.outcomeDigest}
-    and s.summary_input_digest = ${githubWorkUnitSummaryAttempts.summaryInputDigest}
-    and s.attribution_mode = ${githubWorkUnitSummaryAttempts.attributionMode}
-    and s.payload->>'headline' is null
-)`;
-
 const savedUnitForAttempt = async (
   transaction: SummaryTransaction,
   workUnitId: string,
@@ -360,13 +350,6 @@ async function selectClaimCandidate(
   now: Date,
   usage: SummaryUsage
 ) {
-  // Older work may consume only the elapsed share of today's budget. Recent
-  // work can use the remainder immediately instead of waiting behind a backfill.
-  const dayMs = 24 * 60 * 60 * 1000;
-  const elapsed = now.getTime() - Date.parse(`${usage.day}T00:00:00.000Z`);
-  const historicalCapacity =
-    usage.dailyStartedRequests <
-    Math.floor((MAXIMUM_DAILY_STARTED_REQUESTS * elapsed) / dayMs);
   const [candidate] = await transaction
     .select(claimSelection)
     .from(githubWorkUnitSummaryAttempts)
@@ -375,43 +358,9 @@ async function selectClaimCandidate(
       eq(githubWorkUnitSummaryAttempts.workUnitId, githubWorkUnits.id)
     )
     .where(
-      and(
-        or(
-          gte(githubWorkUnits.activityAt, new Date(now.getTime() - dayMs)),
-          sql`${historicalCapacity}`
-        ),
-        inArray(githubWorkUnitSummaryAttempts.state, ["pending", "retryable"]),
-        lte(githubWorkUnitSummaryAttempts.debounceUntil, now),
-        lt(
-          githubWorkUnitSummaryAttempts.startedRequests,
-          MAXIMUM_STARTED_REQUESTS
-        ),
-        isNotNull(githubWorkUnitSummaryAttempts.requestPayload),
-        eq(
-          githubWorkUnitSummaryAttempts.recipe,
-          GITHUB_WORK_UNIT_SUMMARY_RECIPE
-        ),
-        or(
-          savedAttemptExists,
-          and(
-            eq(
-              githubWorkUnits.summaryEvaluationDigest,
-              githubWorkUnits.summaryEvaluatedDigest
-            ),
-            eq(
-              githubWorkUnits.outcomeDigest,
-              githubWorkUnitSummaryAttempts.outcomeDigest
-            ),
-            eq(
-              githubWorkUnits.summaryInputDigest,
-              githubWorkUnitSummaryAttempts.summaryInputDigest
-            ),
-            eq(
-              githubWorkUnits.attributionMode,
-              githubWorkUnitSummaryAttempts.attributionMode
-            )
-          )
-        )
+      claimableSummaryAt(
+        sql`${now.toISOString()}::timestamptz`,
+        sql`${usage.historical}`
       )
     )
     .orderBy(
@@ -495,54 +444,28 @@ const candidateRemainsClaimable = (
   attempt.recipe === GITHUB_WORK_UNIT_SUMMARY_RECIPE &&
   currentUnitMatchesAttempt(unit, attempt);
 
-const utcUsageWindow = (now: Date) => {
-  const year = now.getUTCFullYear();
-  const month = now.getUTCMonth();
-  const monthStart = new Date(Date.UTC(year, month, 1));
-  const nextMonthStart = new Date(Date.UTC(year, month + 1, 1));
-  return {
-    day: now.toISOString().slice(0, 10),
-    monthStart: monthStart.toISOString().slice(0, 10),
-    nextMonthStart: nextMonthStart.toISOString().slice(0, 10),
-  };
-};
-
 const readSummaryUsage = async (transaction: SummaryTransaction, now: Date) => {
-  const window = utcUsageWindow(now);
-  const [row] = await transaction
-    .select({
-      dailyStartedRequests: sql<number>`coalesce(sum(${githubWorkUnitSummaryDailyUsage.startedRequests}) filter (where ${githubWorkUnitSummaryDailyUsage.day} = ${window.day}), 0)::integer`,
-      monthlyStartedRequests: sql<number>`coalesce(sum(${githubWorkUnitSummaryDailyUsage.startedRequests}), 0)::integer`,
-    })
-    .from(githubWorkUnitSummaryDailyUsage)
-    .where(
-      and(
-        gte(githubWorkUnitSummaryDailyUsage.day, window.monthStart),
-        lt(githubWorkUnitSummaryDailyUsage.day, window.nextMonthStart)
-      )
-    );
-  const dailyStartedRequests = row?.dailyStartedRequests ?? 0;
-  const monthlyStartedRequests = row?.monthlyStartedRequests ?? 0;
+  const {
+    rows: [usage],
+  } = await transaction.execute<{
+    daily: number;
+    monthly: number;
+    available: boolean;
+    historical: boolean;
+  }>(summaryCapacityAt(sql`${now.toISOString()}::timestamptz`));
   if (
-    !Number.isSafeInteger(dailyStartedRequests) ||
-    dailyStartedRequests < 0 ||
-    !Number.isSafeInteger(monthlyStartedRequests) ||
-    monthlyStartedRequests < dailyStartedRequests
+    usage === undefined ||
+    !Number.isSafeInteger(usage.daily) ||
+    usage.daily < 0 ||
+    !Number.isSafeInteger(usage.monthly) ||
+    usage.monthly < usage.daily
   ) {
     throw new Error("The persisted GitHub work-unit summary usage is invalid.");
   }
-  return {
-    ...window,
-    dailyStartedRequests,
-    monthlyStartedRequests,
-  };
+  return { ...usage, day: now.toISOString().slice(0, 10) };
 };
 
 type SummaryUsage = Awaited<ReturnType<typeof readSummaryUsage>>;
-
-const hasRequestCapacity = (usage: SummaryUsage) =>
-  usage.dailyStartedRequests < MAXIMUM_DAILY_STARTED_REQUESTS &&
-  usage.monthlyStartedRequests < MAXIMUM_MONTHLY_STARTED_REQUESTS;
 
 const recordStartedRequest = async (
   transaction: SummaryTransaction,
@@ -560,7 +483,7 @@ const recordStartedRequest = async (
     .returning({
       startedRequests: githubWorkUnitSummaryDailyUsage.startedRequests,
     });
-  if (row?.startedRequests !== usage.dailyStartedRequests + 1) {
+  if (row?.startedRequests !== usage.daily + 1) {
     throw new Error("The GitHub work-unit summary usage was not recorded.");
   }
 };
@@ -744,7 +667,7 @@ async function hasCurrentInitialPageSummaryWork(
   ) {
     return false;
   }
-  const canStart = hasRequestCapacity(await readSummaryUsage(transaction, now));
+  const canStart = (await readSummaryUsage(transaction, now)).available;
   const [active] = await transaction
     .select({ revision: githubWorkUnitSummaryAttempts.revision })
     .from(githubWorkUnits)
@@ -889,7 +812,7 @@ export const claimGitHubWorkUnitSummary = async (
     const filled = await fillSavedGitHubSummaries(transaction);
     const usage = await readSummaryUsage(transaction, now);
     let claim: GitHubWorkUnitSummaryClaim | null = null;
-    if (hasRequestCapacity(usage)) {
+    if (usage.available) {
       const candidate = await selectClaimCandidate(transaction, now, usage);
       if (candidate !== null) {
         claim = await tryClaimCandidate(

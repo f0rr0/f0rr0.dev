@@ -285,8 +285,14 @@ Supabase Cron invokes:
 | -------------------------- | ------------------------------------- | -------------------------------------------------------------------- |
 | `/api/cron/github-sync`    | every 5 minutes                       | 15-second request                                                    |
 | `/api/cron/github-worker`  | every 5 minutes, offset by 2 minutes  | 60-second request; default eight items per factual queue and one ref |
-| `/api/cron/github-summary` | every 3 minutes, if work is due       | 60-second request; at most one provider claim                        |
+| `/api/cron/github-summary` | every 3 minutes, if eligible          | 60-second request, at most one provider claim                        |
 | `/api/cron/github-refs`    | every 15 minutes, offset by 4 minutes | 15-second request; eight ref pages/repositories per account          |
+
+Before calling Vercel, Supabase checks for a claimable summary using the same
+UTC limits, historical allowance, and retry rules as the worker. Saved work
+without a current work unit uses the historical allowance. Expired leases
+still trigger recovery when the request budget is exhausted. The worker
+rechecks capacity under its claim lock in case another run used the last slot.
 
 The worker processes factual queues and current-ref repair before recomputing
 the projection and reconciling the minimal summary status. The separate summary
