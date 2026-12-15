@@ -22,6 +22,7 @@ import type {
   PublicGitHubIssueRow,
   PublicGitHubWorkUnitRow,
 } from "@/lib/github-activity-feed-core";
+import type { GitHubRefRepairProgress } from "@/lib/github-activity-processor";
 import type {
   GitHubPullRequestDisplay,
   GitHubIssueStatus,
@@ -424,6 +425,7 @@ export const githubRepositoryRefs = pgTable(
       .notNull(),
     projectionRelevant: boolean("projection_relevant").default(false).notNull(),
     refName: text("ref_name").notNull(),
+    repairProgress: jsonb("repair_progress").$type<GitHubRefRepairProgress>(),
     repairAttempts: integer("repair_attempts").default(0).notNull(),
     repairError: varchar("repair_error", { length: 80 }),
     repairLeaseToken: uuid("repair_lease_token"),

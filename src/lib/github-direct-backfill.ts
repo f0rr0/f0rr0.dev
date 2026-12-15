@@ -1,5 +1,5 @@
 import {
-  ActivityProcessingError,
+  githubActivityErrorCode,
   fetchGitHubCurrentRefMembership,
   GitHubGraphQlResponseError,
 } from "@/lib/github-activity-processor";
@@ -8,6 +8,7 @@ import {
   GitHubResponseError,
 } from "@/lib/github-api";
 import {
+  checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
   completeGitHubRefDeletion,
   completeGitHubRefRepair,
@@ -42,6 +43,7 @@ export interface GitHubCurrentHeadBackfillResult {
 }
 
 interface GitHubCurrentHeadBackfillDependencies {
+  checkpoint: typeof checkpointGitHubRefRepair;
   claim: typeof claimGitHubRefRepairs;
   completeActive: typeof completeGitHubRefRepair;
   completeDeleted: typeof completeGitHubRefDeletion;
@@ -52,6 +54,7 @@ interface GitHubCurrentHeadBackfillDependencies {
 }
 
 const productionDependencies: GitHubCurrentHeadBackfillDependencies = {
+  checkpoint: checkpointGitHubRefRepair,
   claim: claimGitHubRefRepairs,
   completeActive: completeGitHubRefRepair,
   completeDeleted: completeGitHubRefDeletion,
@@ -88,17 +91,14 @@ const providerRetryAtFrom = (error: unknown) => {
   return null;
 };
 
-const errorCode = (error: unknown) => {
-  if (error instanceof ActivityProcessingError) {
-    return error.code;
+const backfillFailureReason = (
+  error: unknown,
+  providerRetry: ReturnType<typeof providerRetryAtFrom>
+) => {
+  if (error instanceof GitHubRequestDeadlineError) {
+    return "deadline";
   }
-  if (error instanceof GitHubResponseError) {
-    return `github_${String(error.status)}`;
-  }
-  if (error instanceof GitHubGraphQlResponseError) {
-    return `github_graphql_${error.kind}`;
-  }
-  return error instanceof Error ? error.name.slice(0, 80) : "unknown_error";
+  return providerRetry === null ? "deferred" : "provider_retry";
 };
 
 const releaseRepairs = async (
@@ -149,6 +149,21 @@ export const backfillGitHubCurrentRefGenerations = async (
     );
   }
   const result = emptyResult();
+  const stopBatch = async (
+    unstarted: readonly ClaimedGitHubRefRepair[],
+    stopReason: Exclude<GitHubCurrentHeadBackfillStopReason, "complete">,
+    retryAt?: Date
+  ) => {
+    await releaseRepairs(unstarted, dependencies);
+    const backlog = await dependencies.readBacklog({
+      repositoryId: input.repositoryId,
+    });
+    return stoppedResult(result, {
+      remainingRefs: backlog.remaining,
+      retryAt: retryAt ?? backlog.retryAt,
+      stopReason,
+    });
+  };
 
   while (!deadlineReached(input.deadlineAt)) {
     const claims = await dependencies.claim({
@@ -178,29 +193,14 @@ export const backfillGitHubCurrentRefGenerations = async (
 
     for (const [index, repair] of claims.entries()) {
       if (deadlineReached(input.deadlineAt)) {
-        await releaseRepairs(claims.slice(index), dependencies);
-        const backlog = await dependencies.readBacklog({
-          repositoryId: input.repositoryId,
-        });
-        return stoppedResult(result, {
-          remainingRefs: backlog.remaining,
-          stopReason: "deadline",
-        });
+        return await stopBatch(claims.slice(index), "deadline");
       }
       try {
         if (!repair.active) {
           const completion = await dependencies.completeDeleted(repair);
           if (completion.stale) {
             result.staleRefs += 1;
-            await releaseRepairs(claims.slice(index + 1), dependencies);
-            const backlog = await dependencies.readBacklog({
-              repositoryId: input.repositoryId,
-            });
-            return stoppedResult(result, {
-              remainingRefs: backlog.remaining,
-              retryAt: backlog.retryAt,
-              stopReason: "deferred",
-            });
+            return await stopBatch(claims.slice(index + 1), "deferred");
           }
           result.deletedGenerations += 1;
           continue;
@@ -210,50 +210,37 @@ export const backfillGitHubCurrentRefGenerations = async (
           githubCurrentRefMembershipReferenceFrom(repair),
           { deadlineAt: input.deadlineAt }
         );
+        if ("progress" in source) {
+          const checkpoint = await dependencies.checkpoint(
+            repair,
+            source.progress
+          );
+          if (checkpoint.stale) {
+            result.staleRefs += 1;
+          }
+          return await stopBatch(claims.slice(index + 1), "deadline");
+        }
         const completion = await dependencies.completeActive(repair, source);
         if (completion.stale) {
           result.staleRefs += 1;
-          await releaseRepairs(claims.slice(index + 1), dependencies);
-          const backlog = await dependencies.readBacklog({
-            repositoryId: input.repositoryId,
-          });
-          return stoppedResult(result, {
-            remainingRefs: backlog.remaining,
-            retryAt: backlog.retryAt,
-            stopReason: "deferred",
-          });
+          return await stopBatch(claims.slice(index + 1), "deferred");
         }
         result.completedGenerations += 1;
         result.insertedCommits += completion.insertedCommits;
         result.memberCommits += completion.memberCount;
       } catch (error) {
-        if (error instanceof GitHubRequestDeadlineError) {
-          await dependencies.release(repair);
-          await releaseRepairs(claims.slice(index + 1), dependencies);
-          const backlog = await dependencies.readBacklog({
-            repositoryId: input.repositoryId,
-          });
-          return stoppedResult(result, {
-            remainingRefs: backlog.remaining,
-            stopReason: "deadline",
-          });
-        }
         const providerRetry = providerRetryAtFrom(error);
         const retryAt = await dependencies.defer(
           repair,
-          errorCode(error),
+          githubActivityErrorCode(error),
           providerRetry?.retryAt ?? null
         );
         result.deferredRefs += 1;
-        await releaseRepairs(claims.slice(index + 1), dependencies);
-        const backlog = await dependencies.readBacklog({
-          repositoryId: input.repositoryId,
-        });
-        return stoppedResult(result, {
-          remainingRefs: backlog.remaining,
-          retryAt,
-          stopReason: providerRetry === null ? "deferred" : "provider_retry",
-        });
+        return await stopBatch(
+          claims.slice(index + 1),
+          backfillFailureReason(error, providerRetry),
+          retryAt
+        );
       }
     }
   }

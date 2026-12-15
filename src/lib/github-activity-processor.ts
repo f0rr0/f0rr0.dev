@@ -1,6 +1,7 @@
 import { tokensForGitHubAccount } from "@/lib/github-accounts";
 import {
   fetchGitHub,
+  GitHubRequestDeadlineError,
   GitHubResponseError,
   githubApiUrl,
   nextGitHubPage,
@@ -72,7 +73,16 @@ export interface GitHubActivityPushObservationSource {
   commits: readonly GitHubCommit[];
 }
 
+// Pages are read newest first. Only the ordered IDs and tracked commits
+// survive a slice, never other authors' messages or raw provider payloads.
+export interface GitHubRefRepairProgress extends GitHubActivityPushObservationSource {
+  coverageSinceAt: string;
+  cursors: readonly string[];
+  repository: string;
+}
+
 export interface GitHubCurrentRefMembershipReference {
+  progress: GitHubRefRepairProgress | null;
   account: TrackedGitHubAccount;
   coverageSinceAt: Date;
   headSha: string;
@@ -157,6 +167,22 @@ export class GitHubGraphQlResponseError extends ActivityProcessingError {
     this.retryAt = options.retryAt ?? null;
   }
 }
+
+export const githubActivityErrorCode = (error: unknown) => {
+  if (error instanceof GitHubRequestDeadlineError) {
+    return "worker_deadline";
+  }
+  if (error instanceof GitHubGraphQlResponseError) {
+    return `github_graphql_${error.kind}`;
+  }
+  if (error instanceof ActivityProcessingError) {
+    return error.code;
+  }
+  if (error instanceof GitHubResponseError) {
+    return `github_${String(error.status)}`;
+  }
+  return error instanceof Error ? error.name.slice(0, 80) : "unknown_error";
+};
 
 export interface GitHubPullRequestMergeCommitResolution {
   mergeCommitSha: string | null;
@@ -443,7 +469,14 @@ export const githubGraphQlPayloadFrom = async (response: Response) => {
   let value: unknown;
   try {
     value = await response.json();
-  } catch {
+  } catch (error) {
+    // The request deadline can expire after headers, while reading the body.
+    if (
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+    ) {
+      throw new GitHubRequestDeadlineError();
+    }
     throw new GitHubGraphQlResponseError("invalid_response", {
       retryable: false,
     });
@@ -1040,11 +1073,12 @@ const compareCommitValuesWithToken = async (
 // payloads include it, or reachable history back to the account's fixed
 // timeline boundary for sparse Events and newly observed refs.
 // oxlint-disable-next-line complexity -- Every GraphQL history invariant fails closed.
-const newBranchCommitValuesWithToken = async (
+async function* newBranchHistoryPages(
   row: GitHubActivityPushObservationReference,
   token: string,
-  options: GitHubProviderRequestOptions = {}
-) => {
+  options: GitHubProviderRequestOptions,
+  cursors: readonly string[] = []
+) {
   const { expectedCommitCount } = row;
   const historySinceAt =
     expectedCommitCount === null ? row.historySinceAt.toISOString() : null;
@@ -1084,14 +1118,14 @@ const newBranchCommitValuesWithToken = async (
       }
     }
   }`;
-  const values: unknown[] = [];
-  let cursor: string | null = null;
-  const visitedCursors = new Set<string>();
+  let count = 0;
+  let cursor = cursors.at(-1) ?? null;
+  const visitedCursors = new Set(cursors);
   while (true) {
     const pageSize =
       expectedCommitCount === null
         ? 100
-        : Math.min(100, expectedCommitCount - values.length);
+        : Math.min(100, expectedCommitCount - count);
     const response = await fetchGitHub(githubApiUrl("/graphql"), {
       body: JSON.stringify({
         query,
@@ -1142,6 +1176,7 @@ const newBranchCommitValuesWithToken = async (
         "GitHub returned incomplete new-branch history."
       );
     }
+    const values: unknown[] = [];
     for (const node of history.nodes) {
       if (!isObject(node)) {
         throw new ActivityProcessingError(
@@ -1163,10 +1198,11 @@ const newBranchCommitValuesWithToken = async (
         sha: node.oid,
       });
     }
+    count += values.length;
     const needsNextPage =
       expectedCommitCount === null
         ? history.pageInfo.hasNextPage
-        : values.length < expectedCommitCount;
+        : count < expectedCommitCount;
     if (needsNextPage) {
       const nextCursor = history.pageInfo.endCursor;
       if (
@@ -1182,9 +1218,22 @@ const newBranchCommitValuesWithToken = async (
       }
       visitedCursors.add(nextCursor);
       cursor = nextCursor;
+      yield { cursor, values };
     } else {
+      yield { cursor: null, values };
       break;
     }
+  }
+}
+
+const newBranchCommitValuesWithToken = async (
+  row: GitHubActivityPushObservationReference,
+  token: string,
+  options: GitHubProviderRequestOptions
+) => {
+  const values: unknown[] = [];
+  for await (const page of newBranchHistoryPages(row, token, options)) {
+    values.push(...page.values);
   }
   return values.toReversed();
 };
@@ -1379,6 +1428,34 @@ const trackedCommitFromPullRequestValue = (
   return trackedCommitFromPushValue(value, sha, repository);
 };
 
+const pushSourceFromValues = (
+  repository: GitHubRepository,
+  values: readonly unknown[]
+) => {
+  const commitShas: string[] = [];
+  const commits: GitHubCommit[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const sha = isObject(value) ? commitShaFrom(value.sha) : null;
+    if (sha === null) {
+      throw new ActivityProcessingError(
+        "source_invalid",
+        "GitHub returned an invalid pushed commit."
+      );
+    }
+    if (seen.has(sha)) {
+      continue;
+    }
+    seen.add(sha);
+    commitShas.push(sha);
+    const commit = trackedCommitFromPushValue(value, sha, repository);
+    if (commit !== null) {
+      commits.push(commit);
+    }
+  }
+  return { commitShas, commits };
+};
+
 const pushObservationSourceWithToken = async (
   row: GitHubActivityPushObservationReference,
   token: string,
@@ -1386,29 +1463,9 @@ const pushObservationSourceWithToken = async (
 ): Promise<GitHubActivityPushObservationSource> => {
   const repository = repositoryReferenceFrom(row);
   const sourceFromValues = (values: readonly unknown[]) => {
-    const commitShas: string[] = [];
-    const commits: GitHubCommit[] = [];
-    const seen = new Set<string>();
-    for (const value of values) {
-      const sha = isObject(value) ? commitShaFrom(value.sha) : null;
-      if (sha === null) {
-        throw new ActivityProcessingError(
-          "source_invalid",
-          "GitHub returned an invalid pushed commit."
-        );
-      }
-      if (seen.has(sha)) {
-        continue;
-      }
-      seen.add(sha);
-      commitShas.push(sha);
-      const commit = trackedCommitFromPushValue(value, sha, repository);
-      if (commit !== null) {
-        commits.push(commit);
-      }
-    }
-    validateGitHubPushObservationCommitShas(row, commitShas);
-    return { commitShas, commits };
+    const source = pushSourceFromValues(repository, values);
+    validateGitHubPushObservationCommitShas(row, source.commitShas);
+    return source;
   };
 
   try {
@@ -1450,31 +1507,110 @@ export const fetchGitHubPushObservationSource = async (
     async (token) => await pushObservationSourceWithToken(row, token, options)
   );
 
-/**
- * Reads the complete tracked-author intersection of one current head back to
- * the explicit coverage boundary. Unlike a push comparison, this result can
- * replace ref membership after a force-push because it is rooted at the
- * current tip and does not retain historical members by assumption.
- */
+const refHistoryReference = (
+  row: GitHubCurrentRefMembershipReference
+): GitHubActivityPushObservationReference => ({
+  account: row.account,
+  afterSha: row.headSha,
+  beforeSha: ZERO_SHA,
+  expectedCommitCount: null,
+  historySinceAt: row.coverageSinceAt,
+  historyUntilAt: null,
+  knownShas: [],
+  observedAt: row.observedAt,
+  refName: row.refName,
+  repository: row.repository,
+  repositoryId: row.repositoryId,
+});
+
+interface RefHistoryOptions extends GitHubProviderRequestOptions {
+  yieldAt?: number;
+}
+
+const resumableProgress = (row: GitHubCurrentRefMembershipReference) =>
+  row.progress?.coverageSinceAt === row.coverageSinceAt.toISOString() &&
+  row.progress.repository === row.repository &&
+  row.progress.commitShas[0] === row.headSha
+    ? row.progress
+    : null;
+
+// A continuation is never a publishable source. The lease owner can save it
+// without touching the last complete generation, even on a mid-page timeout.
+const refHistoryWithToken = async (
+  row: GitHubCurrentRefMembershipReference,
+  token: string,
+  options: RefHistoryOptions
+) => {
+  const reference = refHistoryReference(row);
+  const repository = repositoryReferenceFrom(reference);
+  const coverageSinceAt = row.coverageSinceAt.toISOString();
+  const prior = resumableProgress(row);
+  const cursors = [...(prior?.cursors ?? [])];
+  const commitShas = [...(prior?.commitShas ?? [])];
+  const commits = [...(prior?.commits ?? [])];
+  const seen = new Set(commitShas);
+  const start = cursors.length;
+  const continuation = () => ({
+    progress: {
+      commitShas,
+      commits,
+      coverageSinceAt,
+      cursors,
+      repository: row.repository,
+    },
+  });
+
+  try {
+    for await (const page of newBranchHistoryPages(
+      reference,
+      token,
+      options,
+      cursors
+    )) {
+      const source = pushSourceFromValues(repository, page.values);
+      for (const sha of source.commitShas) {
+        if (seen.has(sha)) {
+          throw new ActivityProcessingError(
+            "source_incomplete",
+            "GitHub repeated a commit across history pages."
+          );
+        }
+        seen.add(sha);
+        commitShas.push(sha);
+      }
+      commits.push(...source.commits);
+      if (page.cursor === null) {
+        break;
+      }
+      if (commitShas[0] !== row.headSha) {
+        throw new ActivityProcessingError(
+          "source_incomplete",
+          "GitHub history did not start at the requested head."
+        );
+      }
+      cursors.push(page.cursor);
+      if (options.yieldAt !== undefined && Date.now() >= options.yieldAt) {
+        return continuation();
+      }
+    }
+  } catch (error) {
+    if (error instanceof GitHubRequestDeadlineError && cursors.length > start) {
+      return continuation();
+    }
+    throw error;
+  }
+  const ordered = commitShas.toReversed();
+  validateGitHubPushObservationCommitShas(reference, ordered);
+  return { commitShas: ordered, commits: commits.toReversed() };
+};
+
 export const fetchGitHubCurrentRefMembership = async (
   row: GitHubCurrentRefMembershipReference,
-  options: GitHubProviderRequestOptions = {}
+  options: RefHistoryOptions = {}
 ) =>
-  await fetchGitHubPushObservationSource(
-    {
-      account: row.account,
-      afterSha: row.headSha,
-      beforeSha: ZERO_SHA,
-      expectedCommitCount: null,
-      historySinceAt: row.coverageSinceAt,
-      historyUntilAt: null,
-      knownShas: [],
-      observedAt: row.observedAt,
-      refName: row.refName,
-      repository: row.repository,
-      repositoryId: row.repositoryId,
-    },
-    options
+  await withGitHubTokenCandidate(
+    row.account,
+    async (token) => await refHistoryWithToken(row, token, options)
   );
 
 const fetchGitHubPullRequestDiffWithToken = async (

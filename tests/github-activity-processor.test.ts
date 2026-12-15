@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   fetchGitHubActivityCommitSource,
   fetchGitHubAssociatedPullRequests,
+  fetchGitHubCurrentRefMembership,
   fetchGitHubPullRequestMembership,
   fetchGitHubPullRequestSnapshot,
   fetchGitHubPullRequestMembershipWithToken,
@@ -1763,5 +1764,125 @@ describe("GitHub activity provider deadlines", () => {
       await assert.rejects(call(), GitHubRequestDeadlineError);
     }
     expect(calls).toBe(0);
+  });
+});
+
+describe("resumable current-head history", () => {
+  const headSha = "a".repeat(40);
+  const olderSha = "b".repeat(40);
+  const row = {
+    account: "f0rr0",
+    coverageSinceAt: new Date("2026-08-01T00:00:00Z"),
+    headSha,
+    observedAt: new Date("2026-09-01T00:00:00Z"),
+    progress: null,
+    refName: "refs/heads/main",
+    repository: "f0rr0/example",
+    repositoryId: "1",
+  } as const;
+
+  const page = (oid: string, endCursor: string | null, tracked = false) =>
+    Response.json({
+      data: {
+        repository: {
+          object: {
+            history: {
+              nodes: [
+                {
+                  author: { user: { databaseId: tracked ? 8_574_219 : 100 } },
+                  committedDate: "2026-08-29T00:00:00Z",
+                  message: tracked ? "tracked" : "untracked text",
+                  oid,
+                },
+              ],
+              pageInfo: { endCursor, hasNextPage: endCursor !== null },
+            },
+          },
+        },
+      },
+    });
+
+  beforeEach(() => {
+    env.GITHUB_TOKENS = JSON.stringify({ f0rr0: "test-token" });
+  });
+
+  test("a deadline saves only complete pages and the next claim resumes in order", async () => {
+    const cursors: (string | null)[] = [];
+    globalThis.fetch = mockFetch(async (_, init) => {
+      const { variables } = JSON.parse(await new Response(init?.body).text());
+      cursors.push(variables.cursor);
+      if (variables.cursor === null) {
+        setSystemTime(Date.now() + 2000);
+        return page(headSha, "older");
+      }
+      return page(olderSha, null, true);
+    });
+    const first = await fetchGitHubCurrentRefMembership(row, {
+      deadlineAt: Date.now() + 1000,
+    });
+    assert.ok("progress" in first);
+    expect(JSON.stringify(first.progress)).not.toContain("untracked text");
+    expect(first.progress.commitShas).toEqual([headSha]);
+    const next = await fetchGitHubCurrentRefMembership({
+      ...row,
+      progress: first.progress,
+    });
+    assert.ok("commits" in next);
+    expect(next.commitShas).toEqual([olderSha, headSha]);
+    expect(next.commits.map(({ sha }) => sha)).toEqual([olderSha]);
+    expect(cursors).toEqual([null, "older"]);
+  });
+
+  test("an aborted response body resumes from the preceding complete page", async () => {
+    let calls = 0;
+    globalThis.fetch = mockFetch(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return page(headSha, "older");
+      }
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(
+              new DOMException("body interrupted", "AbortError")
+            );
+          },
+        })
+      );
+    });
+    const first = await fetchGitHubCurrentRefMembership(row);
+    assert.ok("progress" in first);
+    expect(first.progress.cursors).toEqual(["older"]);
+    await assert.rejects(
+      fetchGitHubCurrentRefMembership({ ...row, progress: first.progress }),
+      GitHubRequestDeadlineError
+    );
+  });
+
+  test("a new coverage boundary restarts history and a cyclic cursor never publishes", async () => {
+    const cursors: (string | null)[] = [];
+    globalThis.fetch = mockFetch(async (_, init) => {
+      const { variables } = JSON.parse(await new Response(init?.body).text());
+      cursors.push(variables.cursor);
+      return page(variables.cursor === null ? headSha : olderSha, "older");
+    });
+    const first = await fetchGitHubCurrentRefMembership(row, {
+      yieldAt: Date.now(),
+    });
+    assert.ok("progress" in first);
+    const resumed = { ...row, progress: first.progress };
+    await assert.rejects(
+      fetchGitHubCurrentRefMembership(resumed),
+      /ended new-branch history/u
+    );
+    await fetchGitHubCurrentRefMembership(
+      { ...resumed, coverageSinceAt: new Date("2026-07-01") },
+      { yieldAt: Date.now() }
+    );
+    expect(cursors).toEqual([null, "older", null]);
+    await assert.rejects(
+      fetchGitHubCurrentRefMembership(resumed, { deadlineAt: Date.now() }),
+      GitHubRequestDeadlineError
+    );
   });
 });

@@ -34,6 +34,10 @@ import type {
 } from "@/lib/github-commits-core";
 import { persistPullRequestSnapshotInTransaction } from "@/lib/github-pull-request-store";
 import {
+  refRepairOnConflict,
+  resetRefRepair,
+} from "@/lib/github-ref-repair-state";
+import {
   upsertGitHubRepositories,
   upsertGitHubRepository,
 } from "@/lib/github-repository-store";
@@ -963,26 +967,7 @@ export const persistGitHubRepositoryRefPage = async (input: {
               WHEN ${isCanonicalIncomingRef} THEN true
               ELSE false
             END`,
-            repairLeaseToken: sql`CASE
-              WHEN excluded.kind = 'head'
-                AND (
-                  NOT ${githubRepositoryRefs.active}
-                  OR ${githubRepositoryRefs.headSha} <> excluded.head_sha
-                  OR ${githubRepositoryRefs.branchLineageId} IS DISTINCT FROM excluded.branch_lineage_id
-                )
-              THEN NULL
-              ELSE ${githubRepositoryRefs.repairLeaseToken}
-            END`,
-            repairLeaseUntil: sql`CASE
-              WHEN excluded.kind = 'head'
-                AND (
-                  NOT ${githubRepositoryRefs.active}
-                  OR ${githubRepositoryRefs.headSha} <> excluded.head_sha
-                  OR ${githubRepositoryRefs.branchLineageId} IS DISTINCT FROM excluded.branch_lineage_id
-                )
-              THEN NULL
-              ELSE ${githubRepositoryRefs.repairLeaseUntil}
-            END`,
+            ...refRepairOnConflict,
           },
           setWhere: lte(
             githubRepositoryRefs.lastObservedAt,
@@ -1000,8 +985,7 @@ export const persistGitHubRepositoryRefPage = async (input: {
           .set({
             active: false,
             lastObservedAt: input.scanStartedAt,
-            repairLeaseToken: null,
-            repairLeaseUntil: null,
+            ...resetRefRepair,
           })
           .where(
             and(
@@ -1370,8 +1354,7 @@ export const persistGitHubWebhookHeadSignal = async (
         .set({
           active: false,
           lastObservedAt: observedAt,
-          repairLeaseToken: null,
-          repairLeaseUntil: null,
+          ...resetRefRepair,
         })
         .where(
           and(
@@ -1431,20 +1414,7 @@ export const persistGitHubWebhookHeadSignal = async (
             headSha,
             lastObservedAt: observedAt,
             projectionRelevant: true,
-            repairLeaseToken: sql`CASE
-              WHEN NOT ${githubRepositoryRefs.active}
-                OR ${githubRepositoryRefs.headSha} <> ${headSha}
-                OR ${githubRepositoryRefs.branchLineageId} IS DISTINCT FROM ${branchLineageId}
-              THEN NULL
-              ELSE ${githubRepositoryRefs.repairLeaseToken}
-            END`,
-            repairLeaseUntil: sql`CASE
-              WHEN NOT ${githubRepositoryRefs.active}
-                OR ${githubRepositoryRefs.headSha} <> ${headSha}
-                OR ${githubRepositoryRefs.branchLineageId} IS DISTINCT FROM ${branchLineageId}
-              THEN NULL
-              ELSE ${githubRepositoryRefs.repairLeaseUntil}
-            END`,
+            ...refRepairOnConflict,
           },
           target: [
             githubRepositoryRefs.repositoryId,
