@@ -1,6 +1,7 @@
 import { tokensForGitHubAccount } from "@/lib/github-accounts";
 import {
   ActivityProcessingError,
+  githubActivityErrorCode,
   fetchGitHubActivityCommitSource,
   fetchGitHubAssociatedPullRequests,
   fetchGitHubCurrentRefMembership,
@@ -49,10 +50,7 @@ import type {
   DueGitHubPullRequest,
   GitHubActivityWorkerScope,
 } from "@/lib/github-activity-worker-store";
-import {
-  GitHubRequestDeadlineError,
-  GitHubResponseError,
-} from "@/lib/github-api";
+import { GitHubResponseError } from "@/lib/github-api";
 import {
   repositoryIdFrom,
   TRACKED_GITHUB_ACCOUNTS,
@@ -64,6 +62,7 @@ import {
   readGitHubAccountCheckpoint,
 } from "@/lib/github-commits-store";
 import {
+  checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
   completeGitHubRefDeletion,
   completeGitHubRefRepair,
@@ -76,6 +75,8 @@ import { refreshGitHubWorkUnitProjection } from "@/lib/github-work-unit-store";
 import type { GitHubWorkUnitProjectionRefreshResult } from "@/lib/github-work-unit-store";
 import { reconcileGitHubWorkUnitSummaryStatus } from "@/lib/github-work-unit-summary-store";
 
+// Bound large histories so enrichment and PR work still get processing time.
+const REF_HISTORY_RESERVE_MS = 5000;
 const DEFAULT_WORKER_MAXIMUM_DURATION_MS = 90_000;
 const MAXIMUM_PUBLICATION_RESERVE_MS = 30_000;
 const MINIMUM_FACTUAL_PROCESSING_MS = 8000;
@@ -114,7 +115,7 @@ export interface GitHubActivityWorkerResult {
   pullRequests: StageResult;
   pullRequestDiscovery: StageResult;
   pullRequestSignals: StageResult;
-  refs: StageResult;
+  refs: RefStageResult;
 }
 
 export interface GitHubActivityWorkerOptions {
@@ -131,29 +132,20 @@ export interface GitHubActivityWorkerOptions {
   scope?: GitHubActivityWorkerScope;
 }
 
-const errorCode = (error: unknown) => {
-  if (error instanceof GitHubRequestDeadlineError) {
-    return "worker_deadline";
-  }
-  if (error instanceof ActivityProcessingError) {
-    return error.code;
-  }
-  if (error instanceof GitHubResponseError) {
-    return `github_${String(error.status)}`;
-  }
-  return error instanceof Error ? error.name.slice(0, 80) : "unknown_error";
-};
-
 const retryAtFrom = (error: unknown) =>
   error instanceof GitHubResponseError ||
   error instanceof GitHubGraphQlResponseError
     ? error.retryAt
     : null;
 
+interface RefStageResult extends StageResult {
+  checkpointed: number;
+}
+
 const processRefRepairs = async (
   context: WorkerContext,
   limit: number,
-  result: StageResult
+  result: RefStageResult
 ) => {
   if (context.deadlineReached()) {
     return;
@@ -181,8 +173,23 @@ const processRefRepairs = async (
       }
       const source = await fetchGitHubCurrentRefMembership(
         githubCurrentRefMembershipReferenceFrom(repair),
-        { deadlineAt: context.deadlineAt }
+        {
+          deadlineAt: context.deadlineAt,
+          yieldAt: context.deadlineAt - REF_HISTORY_RESERVE_MS,
+        }
       );
+      if ("progress" in source) {
+        const checkpoint = await checkpointGitHubRefRepair(
+          repair,
+          source.progress
+        );
+        if (checkpoint.stale) {
+          result.deferred += 1;
+        } else {
+          result.checkpointed += 1;
+        }
+        continue;
+      }
       const completion = await completeGitHubRefRepair(repair, source);
       if (completion.stale) {
         result.deferred += 1;
@@ -190,13 +197,15 @@ const processRefRepairs = async (
         result.completed += 1;
       }
     } catch (error) {
-      await (error instanceof GitHubRequestDeadlineError
-        ? releaseGitHubRefRepair(repair)
-        : deferGitHubRefRepair(repair, errorCode(error), retryAtFrom(error)));
+      await deferGitHubRefRepair(
+        repair,
+        githubActivityErrorCode(error),
+        retryAtFrom(error)
+      );
       result.deferred += 1;
+      result.failed += 1;
     }
   }
-  result.failed = result.deferred;
 };
 
 export const githubActivityFailureIsTerminal = (
@@ -278,13 +287,8 @@ const processObservations = async (
       await completeGitHubPushObservation(observation, source);
       result.completed += 1;
     } catch (error) {
-      const code = errorCode(error);
-      if (error instanceof GitHubRequestDeadlineError) {
-        await releaseGitHubPushObservation(observation);
-        result.deferred += 1;
-      } else if (
-        githubActivityFailureIsTerminal(error, observation.attemptCount)
-      ) {
+      const code = githubActivityErrorCode(error);
+      if (githubActivityFailureIsTerminal(error, observation.attemptCount)) {
         await markGitHubPushObservationUnavailable(observation, code);
         result.unavailable += 1;
       } else {
@@ -328,11 +332,8 @@ const processCommits = async (
         result.failed += 1;
       }
     } catch (error) {
-      const code = errorCode(error);
-      if (error instanceof GitHubRequestDeadlineError) {
-        await releaseGitHubCommitEnrichment(commit);
-        result.deferred += 1;
-      } else if (githubActivityFailureIsTerminal(error, commit.attemptCount)) {
+      const code = githubActivityErrorCode(error);
+      if (githubActivityFailureIsTerminal(error, commit.attemptCount)) {
         await markGitHubCommitUnavailable(commit, code);
         result.unavailable += 1;
       } else {
@@ -375,11 +376,8 @@ const processPullRequestDiscovery = async (
         result.failed += 1;
       }
     } catch (error) {
-      const code = errorCode(error);
-      if (error instanceof GitHubRequestDeadlineError) {
-        await releaseGitHubPullRequestDiscovery(commit);
-        result.deferred += 1;
-      } else if (githubActivityFailureIsTerminal(error, commit.attemptCount)) {
+      const code = githubActivityErrorCode(error);
+      if (githubActivityFailureIsTerminal(error, commit.attemptCount)) {
         await markGitHubPullRequestDiscoveryUnavailable(commit, code);
         result.unavailable += 1;
       } else {
@@ -424,11 +422,8 @@ const processPullRequestSignals = async (
       await completeGitHubPullRequestSignal(signal);
       result.completed += 1;
     } catch (error) {
-      const code = errorCode(error);
-      if (error instanceof GitHubRequestDeadlineError) {
-        await releaseGitHubPullRequestSignal(signal);
-        result.deferred += 1;
-      } else if (githubActivityFailureIsTerminal(error, signal.attemptCount)) {
+      const code = githubActivityErrorCode(error);
+      if (githubActivityFailureIsTerminal(error, signal.attemptCount)) {
         await markGitHubPullRequestSignalUnavailable(signal, code);
         result.unavailable += 1;
       } else {
@@ -574,11 +569,8 @@ const processPullRequests = async (
       await reconcilePullRequest(context, due);
       result.completed += 1;
     } catch (error) {
-      const code = errorCode(error);
-      if (error instanceof GitHubRequestDeadlineError) {
-        await releaseGitHubPullRequestReconciliation(due);
-        result.deferred += 1;
-      } else if (githubActivityFailureIsTerminal(error, due.attemptCount)) {
+      const code = githubActivityErrorCode(error);
+      if (githubActivityFailureIsTerminal(error, due.attemptCount)) {
         await stopGitHubPullRequestReconciliation(due, code);
         result.unavailable += 1;
       } else {
@@ -673,7 +665,7 @@ export const runGitHubActivityWorker = async (
   const pullRequests = emptyStageResult();
   const pullRequestDiscovery = emptyStageResult();
   const pullRequestSignals = emptyStageResult();
-  const refs = emptyStageResult();
+  const refs = { ...emptyStageResult(), checkpointed: 0 };
   const activeAccounts = await activeTrackedAccounts(requestedAccounts);
   const context: WorkerContext = {
     hasCredentials: tokensForGitHubAccount().length > 0,

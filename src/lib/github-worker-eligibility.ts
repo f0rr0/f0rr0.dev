@@ -15,6 +15,7 @@ import type { AnyPgColumn } from "drizzle-orm/pg-core";
 
 import {
   githubAccountCheckpoints,
+  githubAccountRepositoryCatalogs,
   githubCommits,
   githubPullRequests,
   githubPullRequestSignals,
@@ -122,6 +123,13 @@ const desiredRefNeedsRepair = (coverageSinceAt: Clock | null) =>
     and(
       eq(githubRepositoryRefs.active, true),
       eq(githubRepositoryRefs.projectionRelevant, true),
+      // A completed inventory may retire a deleted or inaccessible repository.
+      // Keep webhook-only repos, fresh observations and other accounts' access.
+      sql`coalesce((
+        select bool_or(c.active_access or c.observed_at < ${githubRepositoryRefs.lastObservedAt})
+        from public.${githubAccountRepositoryCatalogs} c
+        where c.repository_id = ${githubRepositoryRefs.repositoryId}
+      ), true)`,
       or(
         isNull(githubRefGenerations.headSha),
         ne(githubRefGenerations.headSha, githubRepositoryRefs.headSha),

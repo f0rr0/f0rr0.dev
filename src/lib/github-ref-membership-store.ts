@@ -14,6 +14,7 @@ import {
 import type {
   GitHubActivityPushObservationSource,
   GitHubCurrentRefMembershipReference,
+  GitHubRefRepairProgress,
 } from "@/lib/github-activity-processor";
 import { githubActivityRetryAt } from "@/lib/github-activity-worker-core";
 import {
@@ -21,6 +22,7 @@ import {
   trackedGitHubAccountFrom,
 } from "@/lib/github-commits-core";
 import type { TrackedGitHubAccount } from "@/lib/github-commits-core";
+import { resetRefRepair } from "@/lib/github-ref-repair-state";
 import { requestGitHubProjectionAfterRefRepair } from "@/lib/github-work-unit-projection-state";
 import {
   availableLease,
@@ -45,6 +47,7 @@ export interface ClaimedActiveGitHubRefRepair extends GitHubRefRepairIdentity {
   account: TrackedGitHubAccount;
   active: true;
   coverageSinceAt: Date;
+  progress: GitHubRefRepairProgress | null;
 }
 
 export interface ClaimedDeletedGitHubRefRepair extends GitHubRefRepairIdentity {
@@ -70,6 +73,7 @@ export const githubCurrentRefMembershipReferenceFrom = (
   account: repair.account,
   coverageSinceAt: repair.coverageSinceAt,
   headSha: repair.desiredHeadSha,
+  progress: repair.progress,
   observedAt: repair.observedAt,
   refName: repair.refName,
   repository: repair.repository,
@@ -200,6 +204,9 @@ export const claimGitHubRefRepairs = async (input: {
         )
       )
       .orderBy(
+        // New work gets the next slot before a long-running history scan.
+        asc(sql`${githubRepositoryRefs.repairProgress} is not null`),
+        asc(githubRepositoryRefs.repairAttempts),
         desc(
           sql<number>`CASE
             WHEN ${githubRepositories.defaultBranch} IS NOT NULL
@@ -240,10 +247,11 @@ export const claimGitHubRefRepairs = async (input: {
             eq(githubRepositoryRefs.kind, "head"),
             eq(githubRepositoryRefs.active, candidate.active),
             eq(githubRepositoryRefs.headSha, candidate.desiredHeadSha),
+            eq(githubRepositoryRefs.branchLineageId, candidate.branchLineageId),
             availableLease(now)
           )
         )
-        .returning({ repositoryId: githubRepositoryRefs.repositoryId });
+        .returning({ progress: githubRepositoryRefs.repairProgress });
       if (updated === undefined) {
         continue;
       }
@@ -270,6 +278,7 @@ export const claimGitHubRefRepairs = async (input: {
           account: checkpoint.account,
           active: true,
           coverageSinceAt: checkpoint.coverageSinceAt,
+          progress: updated.progress,
         });
       }
     }
@@ -509,12 +518,7 @@ export const completeGitHubRefRepair = async (
     }
     await transaction
       .update(githubRepositoryRefs)
-      .set({
-        repairAttempts: 0,
-        repairError: null,
-        repairLeaseToken: null,
-        repairLeaseUntil: null,
-      })
+      .set(resetRefRepair)
       .where(repairIdentity(repair));
     await requestGitHubProjectionAfterRefRepair(
       transaction,
@@ -561,12 +565,7 @@ export const completeGitHubRefDeletion = async (
       );
     await transaction
       .update(githubRepositoryRefs)
-      .set({
-        repairAttempts: 0,
-        repairError: null,
-        repairLeaseToken: null,
-        repairLeaseUntil: null,
-      })
+      .set(resetRefRepair)
       .where(repairIdentity(repair));
     await requestGitHubProjectionAfterRefRepair(
       transaction,
@@ -574,6 +573,20 @@ export const completeGitHubRefDeletion = async (
     );
     return { stale: false };
   });
+
+// Only the current lease may advance a cursor. Changing the desired head or
+// branch lineage revokes that lease in the same write as the new observation.
+export const checkpointGitHubRefRepair = async (
+  repair: ClaimedActiveGitHubRefRepair,
+  progress: GitHubRefRepairProgress
+) => {
+  const [updated] = await getDatabase()
+    .update(githubRepositoryRefs)
+    .set({ ...resetRefRepair, repairProgress: progress })
+    .where(repairIdentity(repair))
+    .returning({ repositoryId: githubRepositoryRefs.repositoryId });
+  return { stale: updated === undefined };
+};
 
 /** Defers a retry while preserving the lease token as the not-before guard. */
 export const deferGitHubRefRepair = async (
@@ -604,7 +617,7 @@ export const deferGitHubRefRepair = async (
   return retryAt;
 };
 
-/** Releases an unstarted/deadline-limited claim without recording a failure. */
+/** Releases an unstarted claim without recording a failure. */
 export const releaseGitHubRefRepair = async (
   repair: ClaimedGitHubRefRepair
 ) => {

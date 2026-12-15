@@ -1,15 +1,24 @@
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { PGlite } from "@electric-sql/pglite";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/pglite";
 
 import {
   eventsDispatchCondition,
   workerDispatchCondition,
 } from "../scripts/github-worker-dispatch";
+import * as database from "../src/db/client";
+import { githubRepositoryRefs } from "../src/db/schema";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
+import {
+  checkpointGitHubRefRepair,
+  claimGitHubRefRepairs,
+  deferGitHubRefRepair,
+} from "../src/lib/github-ref-membership-store";
+import { refRepairOnConflict } from "../src/lib/github-ref-repair-state";
 import { PIPELINE_POLICY_DIGEST } from "../src/lib/github-work-unit-projection-state";
 import { enrichmentDue } from "../src/lib/github-worker-eligibility";
 import {
@@ -73,7 +82,13 @@ beforeAll(async () => {
       next_reconcile_at timestamptz,
       snapshot_id int
     );
+    create table github_account_repository_catalogs (repository_id text,active_access boolean,observed_at timestamptz);
     create table github_repository_refs (
+      first_observed_at timestamptz,
+      last_observed_at timestamptz default '2026-01-01',
+      repair_attempts integer default 0,
+      repair_error text,
+      primary key(repository_id,ref_name),
       repository_id text,
       ref_name text,
       kind text default 'head',
@@ -99,12 +114,13 @@ beforeAll(async () => {
       version_id int
     );
     create table github_work_unit_summary_attempts(repository_id text,state text);
-    create table github_repositories(id text,visibility text);
+    create table github_repositories(id text,visibility text,default_branch text,full_name text);
     create table github_activity_snapshots(repository_id text);
   `);
   for (const file of [
     "0030_github_repository_visibility_revision",
     "0031_page_refreshes",
+    "0032_ref_repair_progress",
   ]) {
     await db.exec(await Bun.file(`drizzle/${file}.sql`).text());
   }
@@ -113,7 +129,7 @@ afterAll(async () => {
   await db.close();
 });
 beforeEach(async () => {
-  await db.exec(`truncate github_account_checkpoints, github_public_feed_head, github_commits,
+  await db.exec(`truncate github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
  github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
  github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
  github_repositories,github_activity_snapshots,public_page_refreshes;`);
@@ -327,4 +343,96 @@ test("visibility revokes in-flight claims and bypasses batching even without an 
     await execute(finishPage(row, true));
   }
   expect(await claim(11)).toHaveLength(0);
+});
+
+test("only newer inventories without any access suppress an orphaned ref", async () => {
+  await db.exec(`insert into github_repository_refs(repository_id,ref_name,head_sha) values ('repo','main','a');
+    insert into github_account_repository_catalogs values ('repo',false,'2025-12-30')`);
+  expect(await dispatched()).toBe(true);
+  await db.exec(
+    "update github_account_repository_catalogs set observed_at='2026-01-02'"
+  );
+  expect(await dispatched()).toBe(false);
+  await db.exec(
+    "insert into github_account_repository_catalogs values ('repo',true,'2026-01-02')"
+  );
+  expect(await dispatched()).toBe(true);
+  await db.exec(`update github_account_repository_catalogs set active_access=false;
+    update github_repository_refs set active=false;
+    insert into github_ref_generations values ('repo','main','a',null,'2025-01-01')`);
+  expect(await dispatched()).toBe(true);
+});
+
+test("checkpoint and retry state follow only the leased head and lineage", async () => {
+  const orm = drizzle(db);
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    orm as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const lineage = crypto.randomUUID();
+  const head = "a".repeat(40);
+  const observe = async (headSha = head, branchLineageId = lineage) => {
+    await orm
+      .insert(githubRepositoryRefs)
+      .values({
+        branchLineageId,
+        headSha,
+        kind: "head",
+        projectionRelevant: true,
+        refName: "refs/heads/main",
+        repositoryId: "1",
+      })
+      .onConflictDoUpdate({
+        set: { ...refRepairOnConflict, branchLineageId, headSha },
+        target: [
+          githubRepositoryRefs.repositoryId,
+          githubRepositoryRefs.refName,
+        ],
+      });
+  };
+  const now = new Date("2026-01-01T00:07:00Z");
+  const claimRepair = async () => {
+    const [repair] = await claimGitHubRefRepairs({ limit: 1, now });
+    if (!repair?.active) {
+      throw new Error("Missing active ref claim.");
+    }
+    return repair;
+  };
+  try {
+    await db.exec(
+      "insert into github_repositories(id,full_name) values ('1','f0rr0/example')"
+    );
+    await observe();
+    const first = await claimRepair();
+    const progress = {
+      commitShas: [head],
+      commits: [],
+      coverageSinceAt: first.coverageSinceAt.toISOString(),
+      cursors: ["next"],
+      repository: first.repository,
+    };
+    expect(await checkpointGitHubRefRepair(first, progress)).toEqual({
+      stale: false,
+    });
+    await observe();
+    const next = await claimRepair();
+    expect(next.progress).toEqual(progress);
+    expect(next.attemptCount).toBe(1);
+    await deferGitHubRefRepair(next, "worker_deadline", null, now);
+    await observe();
+    expect(await dispatched(12)).toBe(false);
+    expect(await dispatched(22)).toBe(true);
+    expect(await claimGitHubRefRepairs({ limit: 1, now })).toHaveLength(0);
+    await observe("b".repeat(40));
+    expect(await dispatched()).toBe(true);
+    const changed = await claimRepair();
+    expect(changed.progress).toBeNull();
+    expect(changed.attemptCount).toBe(1);
+    await observe(changed.desiredHeadSha, crypto.randomUUID());
+    expect(await checkpointGitHubRefRepair(changed, progress)).toEqual({
+      stale: true,
+    });
+    expect((await claimRepair()).progress).toBeNull();
+  } finally {
+    get.mockRestore();
+  }
 });

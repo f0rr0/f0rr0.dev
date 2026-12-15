@@ -132,7 +132,7 @@ const workerResult = (
   pullRequests: emptyWorkerStage(),
   pullRequestDiscovery: emptyWorkerStage(),
   pullRequestSignals: emptyWorkerStage(),
-  refs: emptyWorkerStage(),
+  refs: { ...emptyWorkerStage(), checkpointed: 0 },
   ...overrides,
 });
 

@@ -16,6 +16,7 @@ const activeRepair: Extract<ClaimedGitHubRefRepair, { active: true }> = {
   desiredHeadSha: sha("b"),
   leaseToken: "00000000-0000-4000-8000-000000000001",
   observedAt: new Date("2026-09-01T00:00:00.000Z"),
+  progress: null,
   refName: "refs/heads/main",
   repository: "f0rr0/example",
   repositoryId: "1",

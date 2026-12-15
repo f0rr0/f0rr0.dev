@@ -1,0 +1,1 @@
+ALTER TABLE "github_repository_refs" ADD COLUMN "repair_progress" jsonb;

@@ -106,7 +106,7 @@ test("GitHub workers check publication even without a projection or a new summar
     pullRequests: stage,
     pullRequestDiscovery: stage,
     pullRequestSignals: stage,
-    refs: stage,
+    refs: { ...stage, checkpointed: 0 },
   };
   const worker = spyOn(workWorker, "runGitHubActivityWorker").mockResolvedValue(
     result

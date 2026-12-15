@@ -26,6 +26,7 @@ const activeRepair = (overrides: Partial<ActiveRepair> = {}): ActiveRepair => ({
   desiredHeadSha: sha("a"),
   leaseToken: "20000000-0000-4000-8000-000000000001",
   observedAt: new Date("2026-09-01T00:00:00.000Z"),
+  progress: null,
   refName: "refs/heads/main",
   repository: "f0rr0/example",
   repositoryId: "1",
@@ -64,6 +65,7 @@ const source = (
 });
 
 const dependencies = (overrides: Partial<Dependencies> = {}): Dependencies => ({
+  checkpoint: async () => ({ stale: false }),
   claim: async () => [],
   completeActive: async () => ({
     generation: 1,
@@ -168,7 +170,7 @@ describe("GitHub current-head generation backfill", () => {
     expect(released).toEqual(["refs/heads/next"]);
   });
 
-  test("releases the current batch when one ref reaches the deadline", async () => {
+  test("backs off a timed-out ref and releases only unstarted claims", async () => {
     const first = activeRepair();
     const second = activeRepair({
       leaseToken: "20000000-0000-4000-8000-000000000004",
@@ -182,6 +184,11 @@ describe("GitHub current-head generation backfill", () => {
       },
       dependencies({
         claim: async () => [first, second],
+        defer: async (repair, code) => {
+          expect(repair).toEqual(first);
+          expect(code).toBe("worker_deadline");
+          return retryAt;
+        },
         fetch: async () => {
           throw new GitHubRequestDeadlineError();
         },
@@ -195,9 +202,11 @@ describe("GitHub current-head generation backfill", () => {
     expect(result).toMatchObject({
       complete: false,
       remainingRefs: 2,
+      deferredRefs: 1,
+      retryAt,
       stopReason: "deadline",
     });
-    expect(released).toEqual(["refs/heads/main", "refs/heads/next"]);
+    expect(released).toEqual(["refs/heads/next"]);
   });
 
   test("does not spin when all remaining generations are durably deferred", async () => {
