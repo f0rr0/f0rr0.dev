@@ -1146,7 +1146,9 @@ export const githubRefMemberships = pgTable(
         githubRefGenerations.generation,
       ],
       name: "gh_ref_memberships_generation_fk",
-    }).onDelete("cascade"),
+    })
+      .onDelete("cascade")
+      .onUpdate("cascade"),
     foreignKey({
       columns: [table.commitRepositoryId, table.commitSha],
       foreignColumns: [githubCommits.repositoryId, githubCommits.sha],

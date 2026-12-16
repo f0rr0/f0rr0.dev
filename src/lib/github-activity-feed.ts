@@ -125,6 +125,11 @@ export const publishGitHubActivity = async (deadlineAt: number) => {
       const today = getRequestDay();
       return {
         revision: page.head.feedRevision,
+        stamps: {
+          githubDay: today,
+          githubOrder: page.orderingRevision,
+          githubHead: page.head.revision,
+        },
         versions: {
           "/": activityVersion(page, today, true),
           "/work": activityVersion(page, today, false),

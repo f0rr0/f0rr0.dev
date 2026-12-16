@@ -125,7 +125,11 @@ Publication uses only a mutually consistent snapshot:
 
 If a desired ref tip changes before its new generation is complete, direct and
 branch units for that repository fail closed on the next projection refresh.
-The new generation atomically replaces the previous membership; partial
+The worker can reuse a complete generation when the lineage and coverage
+match and GitHub proves a contiguous single-parent chain from the desired
+head back to that generation. It rechecks the base under lock and advances
+the retained membership and new commits together. Merges, gaps, rewrites and
+changes to the coverage window use the complete paginated history. Partial
 membership is never published.
 
 Once verified, public, private, and internal repository facts remain usable
@@ -291,10 +295,10 @@ Supabase Cron checks these schedules.
 
 The Events job skips a slot when all accounts are paused or deferred. The
 factual worker runs at minute 02 UTC each hour for recovery. Other slots
-require due work, a pending projection, a policy change, active summary
-status or a feed revision that has not reached the page queue. The scheduler
-shares the claim conditions with the worker, which checks them again before
-taking leases. Pending summaries protect stored evidence from cleanup.
+require due work, a pending projection or a policy change. The scheduler
+and worker share a single query for all queues. Each claim rechecks eligibility
+before taking leases. The worker also processes work created by earlier stages
+in the same run. Pending summaries protect stored evidence from cleanup.
 Only current work, ref and PR memberships can request a pruned patch again.
 
 Before calling Vercel, Supabase checks for a claimable summary using the same
@@ -308,14 +312,17 @@ the projection and reconciling the minimal summary status. The separate summary
 worker may claim one provider request, with newer work staying ahead of older
 backlog. Webhooks shorten discovery, but they do not render a page directly;
 publication still waits for the bounded factual worker.
-Both workers queue changes to the latest visible day for Home and to the
-initial page, ordering or cursor for Work. Home also accepts token changes.
-The page job merges updates by path and warms changed pages at minutes
-09, 19, 29, 39, 49 and 59 UTC. Repository visibility changes supersede
-in-flight refreshes and bypass batching on the next minute tick. A failed
-warm, unmatched HTML or concurrent change leaves the page pending.
-Check `public_page_refreshes` for pending paths and lease expiry. Rendered
-pages also expire after five minutes.
+Every five minutes starting at minute 04 UTC, the database checks source
+revisions, day boundaries and pending paths. The page job reads changed
+sources and compares the latest visible day for Home and the initial page,
+ordering and cursor for Work. Home also accepts token changes. Status updates
+alone leave the HTML cached. Only changed digests need a warm.
+Repository visibility changes supersede in-flight refreshes and bypass
+batching on the next minute tick. A failed warm, unmatched HTML or
+concurrent content change leaves the page pending.
+Check `public_page_refreshes` for pending paths and lease expiry. A production
+build schedules a check of the canonical HTML two minutes later. Timed
+regeneration remains available hourly for recovery.
 Timeline payloads are read from the current projection and are never held in a
 shared response cache.
 

@@ -26,12 +26,12 @@ import {
   claimableSummaryAt,
   summaryCapacityAt,
 } from "../src/lib/github-summary-eligibility";
-import { refreshDue } from "../src/lib/public-page-store";
-import { productionSiteOrigin } from "../src/lib/site-url";
 import {
   eventsDispatchCondition,
   workerDispatchCondition,
-} from "./github-worker-dispatch";
+} from "../src/lib/github-worker-dispatch";
+import { pageDispatchCondition } from "../src/lib/public-page-store";
+import { productionSiteOrigin } from "../src/lib/site-url";
 import { shouldApplyProductionMigrations } from "./migrate-production-database";
 
 const SECRET_DESCRIPTION = "Vercel cron configuration";
@@ -151,7 +151,7 @@ const dispatchCondition = (urlSecretName: string) => {
       return summaryDispatchCondition();
     }
     case PAGES_URL_NAME: {
-      return sql`exists(select 1 from public.public_page_refreshes where ${refreshDue()})`;
+      return pageDispatchCondition();
     }
     default: {
       return sql`true`;
@@ -238,6 +238,10 @@ export const supabaseCronJobsFrom = (
   ];
 };
 
+export const shouldConfigureSupabaseCronForProduction = (
+  environment: SupabaseCronEnvironment
+) => shouldApplyProductionMigrations(environment);
+
 export const configureSupabaseCron = async (
   environment: SupabaseCronEnvironment = env
 ) => {
@@ -308,6 +312,12 @@ export const configureSupabaseCron = async (
       "23 3 * * *",
       "select public.cleanup_activity_history()",
     ]);
+    // Build-time data can predate production promotion. Verify after alias
+    // assignment, including deployments with no new source revision.
+    if (shouldConfigureSupabaseCronForProduction(environment)) {
+      await client.query(`update public.public_page_refreshes set versions =
+        versions || jsonb_build_object('verifyAfter',now() + interval '2 minutes')`);
+    }
     await client.query("commit");
     process.stdout.write(
       `Configured ${String(enabledJobs.length + 1)} Supabase cron jobs.\n`
@@ -321,10 +331,6 @@ export const configureSupabaseCron = async (
     await client.end();
   }
 };
-
-export const shouldConfigureSupabaseCronForProduction = (
-  environment: SupabaseCronEnvironment
-) => shouldApplyProductionMigrations(environment);
 
 export const configureProductionSupabaseCron = async (
   environment: SupabaseCronEnvironment = env

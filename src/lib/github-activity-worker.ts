@@ -1,3 +1,4 @@
+import { getDatabase } from "@/db/client";
 import { tokensForGitHubAccount } from "@/lib/github-accounts";
 import {
   ActivityProcessingError,
@@ -56,11 +57,7 @@ import {
   TRACKED_GITHUB_ACCOUNTS,
 } from "@/lib/github-commits-core";
 import type { TrackedGitHubAccount } from "@/lib/github-commits-core";
-import {
-  isGitHubAccountPaused,
-  persistGitHubCommitReferences,
-  readGitHubAccountCheckpoint,
-} from "@/lib/github-commits-store";
+import { persistGitHubCommitReferences } from "@/lib/github-commits-store";
 import {
   checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
@@ -74,6 +71,8 @@ import { ensureGitHubWorkUnitProjectionRequest } from "@/lib/github-work-unit-pr
 import { refreshGitHubWorkUnitProjection } from "@/lib/github-work-unit-store";
 import type { GitHubWorkUnitProjectionRefreshResult } from "@/lib/github-work-unit-store";
 import { reconcileGitHubWorkUnitSummaryStatus } from "@/lib/github-work-unit-summary-store";
+import { workerQueues } from "@/lib/github-worker-dispatch";
+import type { WorkerQueues } from "@/lib/github-worker-dispatch";
 
 // Bound large histories so enrichment and PR work still get processing time.
 const REF_HISTORY_RESERVE_MS = 5000;
@@ -231,19 +230,6 @@ export const githubActivityFailureIsTerminal = (
     error instanceof ActivityProcessingError &&
     TERMINAL_ACTIVITY_PROCESSING_CODES.has(error.code)
   );
-};
-
-const activeTrackedAccounts = async (
-  requestedAccounts: readonly TrackedGitHubAccount[] = TRACKED_GITHUB_ACCOUNTS
-) => {
-  const accounts: TrackedGitHubAccount[] = [];
-  for (const account of requestedAccounts) {
-    const checkpoint = await readGitHubAccountCheckpoint(account);
-    if (!isGitHubAccountPaused(checkpoint)) {
-      accounts.push(account);
-    }
-  }
-  return accounts;
 };
 
 const observedSinceLastReconciliation = (due: DueGitHubPullRequest) =>
@@ -624,9 +610,11 @@ const checkedWorkerScope = (
   };
 };
 
-export const runGitHubActivityWorker = async (
-  options: GitHubActivityWorkerOptions = {}
-): Promise<GitHubActivityWorkerResult> => {
+const processDueQueues = async (
+  options: GitHubActivityWorkerOptions,
+  context: WorkerContext,
+  due: WorkerQueues
+) => {
   const commitLimit = boundedWorkerLimit(options.commitLimit);
   const observationLimit = boundedWorkerLimit(options.observationLimit);
   const pullRequestDiscoveryLimit = boundedWorkerLimit(
@@ -637,6 +625,59 @@ export const runGitHubActivityWorker = async (
     options.pullRequestSignalLimit
   );
   const refLimit = boundedWorkerLimit(options.refLimit, 1);
+  const observations = emptyStageResult();
+  const commits = emptyStageResult();
+  const pullRequests = emptyStageResult();
+  const pullRequestDiscovery = emptyStageResult();
+  const pullRequestSignals = emptyStageResult();
+  const refs = { ...emptyStageResult(), checkpointed: 0 };
+  if (context.hasCredentials && due.observations) {
+    await processObservations(context, observationLimit, observations);
+  }
+  if (context.hasCredentials && due.signals) {
+    await processPullRequestSignals(
+      context,
+      pullRequestSignalLimit,
+      pullRequestSignals
+    );
+  }
+  if (options.includeRefs !== false && due.refs) {
+    await processRefRepairs(context, refLimit, refs);
+  }
+  // Earlier stages can create work after the initial read. Follow those
+  // dependencies immediately so a fresh push still publishes in one run.
+  if (context.hasCredentials) {
+    if (due.commits || observations.completed > 0 || refs.completed > 0) {
+      await processCommits(context, commitLimit, commits);
+    }
+    if (due.discovery || commits.completed > 0) {
+      await processPullRequestDiscovery(
+        context,
+        pullRequestDiscoveryLimit,
+        pullRequestDiscovery
+      );
+    }
+    if (
+      due.prs ||
+      pullRequestSignals.completed > 0 ||
+      pullRequestDiscovery.completed > 0
+    ) {
+      await processPullRequests(context, pullRequestLimit, pullRequests);
+    }
+  }
+  return {
+    commits,
+    observations,
+    pullRequests,
+    pullRequestDiscovery,
+    pullRequestSignals,
+    refs,
+  };
+};
+
+export const runGitHubActivityWorker = async (
+  options: GitHubActivityWorkerOptions = {}
+): Promise<GitHubActivityWorkerResult> => {
   const maximumDurationMs =
     options.maximumDurationMs ?? DEFAULT_WORKER_MAXIMUM_DURATION_MS;
   const requestedAccounts = checkedWorkerAccounts(options.accounts);
@@ -660,13 +701,14 @@ export const runGitHubActivityWorker = async (
   const processingDurationMs = maximumDurationMs - publicationReserveMs;
   const deadlineReached = () =>
     workerDeadlineReached(startedAt, processingDurationMs);
-  const observations = emptyStageResult();
-  const commits = emptyStageResult();
-  const pullRequests = emptyStageResult();
-  const pullRequestDiscovery = emptyStageResult();
-  const pullRequestSignals = emptyStageResult();
-  const refs = { ...emptyStageResult(), checkpointed: 0 };
-  const activeAccounts = await activeTrackedAccounts(requestedAccounts);
+  const {
+    rows: [due],
+  } = await getDatabase().execute<WorkerQueues & Record<string, unknown>>(
+    workerQueues()
+  );
+  const activeAccounts = requestedAccounts.filter((account) =>
+    due.accounts.includes(account)
+  );
   const context: WorkerContext = {
     hasCredentials: tokensForGitHubAccount().length > 0,
     activeAccounts,
@@ -676,41 +718,19 @@ export const runGitHubActivityWorker = async (
   };
   const overallDeadlineReached = () =>
     workerDeadlineReached(startedAt, maximumDurationMs);
-  if (context.hasCredentials) {
-    await processObservations(context, observationLimit, observations);
-    await processPullRequestSignals(
-      context,
-      pullRequestSignalLimit,
-      pullRequestSignals
-    );
-  }
-  if (options.includeRefs !== false) {
-    await processRefRepairs(context, refLimit, refs);
-  }
-  if (context.hasCredentials) {
-    await processCommits(context, commitLimit, commits);
-    await processPullRequestDiscovery(
-      context,
-      pullRequestDiscoveryLimit,
-      pullRequestDiscovery
-    );
-    await processPullRequests(context, pullRequestLimit, pullRequests);
-  }
+  const stages = await processDueQueues(options, context, due);
   const projection =
     options.includeProjection !== false &&
     (await ensureGitHubWorkUnitProjectionRequest()) !== null
       ? await refreshGitHubWorkUnitProjection(new Date())
       : null;
-  await reconcileGitHubWorkUnitSummaryStatus(new Date());
+  if (
+    projection !== null ||
+    due.recovery ||
+    options.includeProjection === false
+  ) {
+    await reconcileGitHubWorkUnitSummaryStatus(new Date());
+  }
 
-  return {
-    commits,
-    deadlineReached: overallDeadlineReached(),
-    observations,
-    projection,
-    pullRequests,
-    pullRequestDiscovery,
-    pullRequestSignals,
-    refs,
-  };
+  return { ...stages, deadlineReached: overallDeadlineReached(), projection };
 };

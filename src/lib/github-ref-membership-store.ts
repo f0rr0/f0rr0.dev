@@ -12,7 +12,7 @@ import {
   githubRepositoryRefs,
 } from "@/db/schema";
 import type {
-  GitHubActivityPushObservationSource,
+  GitHubRefMembershipSource,
   GitHubCurrentRefMembershipReference,
   GitHubRefRepairProgress,
 } from "@/lib/github-activity-processor";
@@ -47,6 +47,7 @@ export interface ClaimedActiveGitHubRefRepair extends GitHubRefRepairIdentity {
   account: TrackedGitHubAccount;
   active: true;
   coverageSinceAt: Date;
+  previousHeadSha?: string;
   progress: GitHubRefRepairProgress | null;
 }
 
@@ -73,6 +74,7 @@ export const githubCurrentRefMembershipReferenceFrom = (
   account: repair.account,
   coverageSinceAt: repair.coverageSinceAt,
   headSha: repair.desiredHeadSha,
+  previousHeadSha: repair.previousHeadSha,
   progress: repair.progress,
   observedAt: repair.observedAt,
   refName: repair.refName,
@@ -173,6 +175,10 @@ export const claimGitHubRefRepairs = async (input: {
         attemptCount: githubRepositoryRefs.repairAttempts,
         branchLineageId: githubRepositoryRefs.branchLineageId,
         desiredHeadSha: githubRepositoryRefs.headSha,
+        previousHeadSha: sql<string | null>`case
+          when ${githubRefGenerations.branchLineageId} = ${githubRepositoryRefs.branchLineageId}
+            and ${githubRefGenerations.coverageSinceAt} = ${checkpoint?.coverageSinceAt.toISOString() ?? null}::timestamptz
+          then ${githubRefGenerations.headSha} end`,
         observedAt: githubRepositoryRefs.lastObservedAt,
         refName: githubRepositoryRefs.refName,
         repository: githubRepositories.fullName,
@@ -278,6 +284,7 @@ export const claimGitHubRefRepairs = async (input: {
           account: checkpoint.account,
           active: true,
           coverageSinceAt: checkpoint.coverageSinceAt,
+          previousHeadSha: candidate.previousHeadSha ?? undefined,
           progress: updated.progress,
         });
       }
@@ -350,8 +357,16 @@ export const readGitHubRefRepairBacklog = async (input: {
 
 export const validateGitHubRefRepairSource = (
   repair: ClaimedActiveGitHubRefRepair,
-  source: GitHubActivityPushObservationSource
+  source: GitHubRefMembershipSource
 ) => {
+  if (
+    source.extendsHeadSha !== undefined &&
+    (source.extendsHeadSha !== repair.previousHeadSha ||
+      source.commitShas.length === 0 ||
+      source.commitShas.includes(source.extendsHeadSha))
+  ) {
+    throw new TypeError("GitHub returned an invalid ref extension.");
+  }
   const reachableShas = new Set(source.commitShas);
   if (
     reachableShas.size !== source.commitShas.length ||
@@ -379,6 +394,50 @@ export const validateGitHubRefRepairSource = (
   }
 };
 
+type Transaction = Parameters<
+  Parameters<ReturnType<typeof getDatabase>["transaction"]>[0]
+>[0];
+
+// The generation FK advances the verified prefix atomically. A non-linear
+// or incomplete history must always replace membership from scratch.
+const prepareMemberships = async (
+  transaction: Transaction,
+  repair: ClaimedActiveGitHubRefRepair,
+  source: GitHubRefMembershipSource,
+  previous:
+    | Pick<
+        typeof githubRefGenerations.$inferSelect,
+        "headSha" | "branchLineageId" | "coverageSinceAt"
+      >
+    | undefined
+) => {
+  const members = and(
+    eq(githubRefMemberships.repositoryId, repair.repositoryId),
+    eq(githubRefMemberships.refName, repair.refName)
+  );
+  if (source.extendsHeadSha === undefined) {
+    if (previous !== undefined) {
+      await transaction.delete(githubRefMemberships).where(members);
+    }
+    return { count: 0, offset: 0 };
+  }
+  if (
+    previous?.headSha !== source.extendsHeadSha ||
+    previous.branchLineageId !== repair.branchLineageId ||
+    previous.coverageSinceAt.getTime() !== repair.coverageSinceAt.getTime()
+  ) {
+    throw new Error("The verified GitHub ref base changed during repair.");
+  }
+  const [retained] = await transaction
+    .select({
+      count: sql<number>`count(*)::int`,
+      offset: sql<number>`coalesce(max(${githubRefMemberships.position}) + 1, 0)`,
+    })
+    .from(githubRefMemberships)
+    .where(members);
+  return retained;
+};
+
 /**
  * Atomically replaces the last complete generation after persisting any newly
  * discovered tracked commit references. A changed desired tip makes the result
@@ -386,7 +445,7 @@ export const validateGitHubRefRepairSource = (
  */
 export const completeGitHubRefRepair = async (
   repair: ClaimedActiveGitHubRefRepair,
-  source: GitHubActivityPushObservationSource,
+  source: GitHubRefMembershipSource,
   now = new Date()
 ): Promise<GitHubRefRepairCompletion> => {
   validateGitHubRefRepairSource(repair, source);
@@ -449,6 +508,9 @@ export const completeGitHubRefRepair = async (
     const [previous] = await transaction
       .select({
         generation: githubRefGenerations.generation,
+        headSha: githubRefGenerations.headSha,
+        branchLineageId: githubRefGenerations.branchLineageId,
+        coverageSinceAt: githubRefGenerations.coverageSinceAt,
       })
       .from(githubRefGenerations)
       .where(
@@ -458,42 +520,34 @@ export const completeGitHubRefRepair = async (
         )
       )
       .for("update");
+    const retained = await prepareMemberships(
+      transaction,
+      repair,
+      source,
+      previous
+    );
     const generation = (previous?.generation ?? 0) + 1;
-    if (previous === undefined) {
-      await transaction.insert(githubRefGenerations).values({
-        branchLineageId: repair.branchLineageId,
-        completedAt: now,
-        coverageSinceAt: repair.coverageSinceAt,
-        generation,
-        headSha: repair.desiredHeadSha,
+    const values = {
+      branchLineageId: repair.branchLineageId,
+      completedAt: now,
+      coverageSinceAt: repair.coverageSinceAt,
+      generation,
+      headSha: repair.desiredHeadSha,
+    };
+    await transaction
+      .insert(githubRefGenerations)
+      .values({
+        ...values,
         refName: repair.refName,
         repositoryId: repair.repositoryId,
+      })
+      .onConflictDoUpdate({
+        target: [
+          githubRefGenerations.repositoryId,
+          githubRefGenerations.refName,
+        ],
+        set: values,
       });
-    } else {
-      await transaction
-        .delete(githubRefMemberships)
-        .where(
-          and(
-            eq(githubRefMemberships.repositoryId, repair.repositoryId),
-            eq(githubRefMemberships.refName, repair.refName)
-          )
-        );
-      await transaction
-        .update(githubRefGenerations)
-        .set({
-          branchLineageId: repair.branchLineageId,
-          completedAt: now,
-          coverageSinceAt: repair.coverageSinceAt,
-          generation,
-          headSha: repair.desiredHeadSha,
-        })
-        .where(
-          and(
-            eq(githubRefGenerations.repositoryId, repair.repositoryId),
-            eq(githubRefGenerations.refName, repair.refName)
-          )
-        );
-    }
 
     if (source.commits.length > 0) {
       const commitsBySha = new Map(
@@ -508,7 +562,7 @@ export const completeGitHubRefRepair = async (
                 commitRepositoryId: commit.repositoryId,
                 commitSha: sha,
                 generation,
-                position,
+                position: retained.offset + position,
                 refName: repair.refName,
                 repositoryId: repair.repositoryId,
               },
@@ -527,7 +581,7 @@ export const completeGitHubRefRepair = async (
     return {
       generation,
       insertedCommits: inserted.length,
-      memberCount: source.commits.length,
+      memberCount: retained.count + source.commits.length,
       stale: false,
     };
   });

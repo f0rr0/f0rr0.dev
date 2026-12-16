@@ -6,23 +6,26 @@ import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 
-import {
-  eventsDispatchCondition,
-  workerDispatchCondition,
-} from "../scripts/github-worker-dispatch";
 import * as database from "../src/db/client";
 import { githubRepositoryRefs } from "../src/db/schema";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
 import {
   checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
+  completeGitHubRefRepair,
   deferGitHubRefRepair,
 } from "../src/lib/github-ref-membership-store";
 import { refRepairOnConflict } from "../src/lib/github-ref-repair-state";
 import { PIPELINE_POLICY_DIGEST } from "../src/lib/github-work-unit-projection-state";
+import {
+  eventsDispatchCondition,
+  workerDispatchCondition,
+  workerQueues,
+} from "../src/lib/github-worker-dispatch";
 import { enrichmentDue } from "../src/lib/github-worker-eligibility";
 import {
   claimPages,
+  pageDispatchCondition,
   finishPage,
   queuePages,
 } from "../src/lib/public-page-store";
@@ -54,6 +57,7 @@ beforeAll(async () => {
       events_next_poll_at timestamptz,
       events_last_attempted_at timestamptz
     );
+    create table codex_public_revisions (scope text,revision bigint);
     create table github_public_feed_head (
       id boolean default true,
       projection_request_token uuid,
@@ -104,23 +108,33 @@ beforeAll(async () => {
       ref_name text,
       head_sha text,
       branch_lineage_id uuid,
-      coverage_since_at timestamptz
+      coverage_since_at timestamptz,
+      generation bigint default 1,
+      completed_at timestamptz,
+      primary key(repository_id,ref_name),
+      unique(repository_id,ref_name,generation)
     );
     create table github_work_unit_memberships(logical_repository_id text,logical_sha text);
-    create table github_ref_memberships(commit_repository_id text,commit_sha text);
+    create table github_ref_memberships(
+      commit_repository_id text,commit_sha text,
+      repository_id text,ref_name text,generation bigint, position int,
+      constraint gh_ref_memberships_generation_fk foreign key(repository_id,ref_name,generation)
+      references github_ref_generations(repository_id,ref_name,generation) on delete cascade
+    );
     create table github_pull_request_memberships (
       commit_repository_id text,
       commit_sha text,
       version_id int
     );
     create table github_work_unit_summary_attempts(repository_id text,state text);
-    create table github_repositories(id text,visibility text,default_branch text,full_name text);
+    create table github_repositories(id text,visibility text,default_branch text,full_name text,heads_last_reconciled_at timestamptz);
     create table github_activity_snapshots(repository_id text);
   `);
   for (const file of [
     "0030_github_repository_visibility_revision",
     "0031_page_refreshes",
     "0032_ref_repair_progress",
+    "0033_advance_ref_memberships",
   ]) {
     await db.exec(await Bun.file(`drizzle/${file}.sql`).text());
   }
@@ -129,7 +143,7 @@ afterAll(async () => {
   await db.close();
 });
 beforeEach(async () => {
-  await db.exec(`truncate github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
+  await db.exec(`truncate codex_public_revisions,github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
  github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
  github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
  github_repositories,github_activity_snapshots,public_page_refreshes;`);
@@ -168,12 +182,27 @@ test("event polling respects every account’s next poll time and pause state", 
   expect(await due(11)).toBe(true);
 });
 
-test("idle slots skip Vercel but sweep hourly, reconcile status and notice policy or projection changes", async () => {
+test("idle workers sweep hourly and notice policy or projection changes", async () => {
   expect(await dispatched()).toBe(false);
   expect(await dispatched(2)).toBe(true);
+  expect(await execute(workerQueues(time(2)))).toEqual([
+    {
+      accounts: expect.arrayContaining([...TRACKED_GITHUB_ACCOUNTS]),
+      recovery: true,
+      projection: false,
+      observations: false,
+      signals: false,
+      prs: false,
+      refs: false,
+      commits: false,
+      discovery: false,
+    },
+  ]);
+  await db.exec(
+    "update github_public_feed_head set feed_revision=2, summarizing=true"
+  );
+  expect(await dispatched()).toBe(false);
   for (const change of [
-    "feed_revision=2",
-    "summarizing=true",
     "summary_policy_digest=null",
     "projection_request_token=gen_random_uuid()",
   ]) {
@@ -193,6 +222,13 @@ test("scheduled claims agree on expired leases, due retries and paused accounts"
     );
     expect(await dispatched()).toBe(false);
     expect(await dispatched(12)).toBe(true);
+    expect(await execute(workerQueues(time(12)))).toMatchObject([
+      {
+        observations: queue === "github_push_observations",
+        signals: queue === "github_pull_request_signals",
+        recovery: false,
+      },
+    ]);
     await db.exec(`update ${queue} set state='pending',lease_until=null`);
     expect(await dispatched()).toBe(true);
     await db.exec("update github_account_checkpoints set paused=true");
@@ -274,7 +310,7 @@ test("page changes merge across producers, stay isolated by path, and survive st
   await execute(queuePages("codex", { "/": "b", "/tokens": "t" }, "1"));
   expect(await claim(8)).toHaveLength(0);
   const rows = await claim(9);
-  expect(rows).toHaveLength(2);
+  expect(rows).toHaveLength(3);
   const home = rows.find((row) => row.path === "/");
   const work = rows.find((row) => row.path === "/work");
   if (!home || !work) {
@@ -290,7 +326,10 @@ test("page changes merge across producers, stay isolated by path, and survive st
   await execute(queuePages("github", { "/": "c", "/work": "w" }, "1"));
   await execute(finishPage(home, true));
   await execute(finishPage(work, true));
-  const [retry] = await claim(19);
+  const retry = (await claim(19)).find((row) => row.path === "/");
+  if (!retry) {
+    throw new Error("Missing homepage retry");
+  }
   expect(retry.versions).toEqual({
     github: "c",
     codex: "b",
@@ -300,7 +339,11 @@ test("page changes merge across producers, stay isolated by path, and survive st
   await execute(finishPage(retry, false));
   const pending = await claim(29);
   expect(pending.map((row) => row.path).toSorted()).toEqual(["/", "/tokens"]);
-  const [newLease] = await claim(39);
+  const renewed = await claim(39);
+  const newLease = renewed.find((row) => row.path === "/");
+  if (!newLease) {
+    throw new Error("Missing new lease");
+  }
   expect(newLease.path).toBe("/");
   // The late Home response must not clear its newer lease. Tokens never responds.
   for (const old of pending) {
@@ -435,4 +478,156 @@ test("checkpoint and retry state follow only the leased head and lineage", async
   } finally {
     get.mockRestore();
   }
+});
+
+test("linear ref advances retain earlier members atomically and a rewrite removes them", async () => {
+  const orm = drizzle(db);
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    orm as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const lineage = crypto.randomUUID();
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const rewrite = "c".repeat(40);
+  try {
+    await db.exec(`insert into github_repositories(id,full_name) values ('1','f0rr0/example');
+      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha) values ('1','refs/heads/main','${lineage}','${head}');
+      insert into github_ref_generations values ('1','refs/heads/main','${base}','${lineage}','2025-01-01');
+      insert into github_ref_memberships values ('1','${base}','1','refs/heads/main',1,5)`);
+    const [repair] = await claimGitHubRefRepairs({ limit: 1 });
+    if (!repair?.active) {
+      throw new Error("Missing repair");
+    }
+    expect(repair.previousHeadSha).toBe(base);
+    const completion = await completeGitHubRefRepair(repair, {
+      extendsHeadSha: base,
+      commitShas: [head],
+      commits: [],
+    });
+    expect(completion).toMatchObject({
+      generation: 2,
+      memberCount: 1,
+      stale: false,
+    });
+    expect(
+      (
+        await db.query(
+          "select generation::int, position from github_ref_memberships"
+        )
+      ).rows
+    ).toEqual([{ generation: 2, position: 5 }]);
+    expect(await dispatched()).toBe(false);
+    await db.query("update github_repository_refs set head_sha=$1", [rewrite]);
+    const [replace] = await claimGitHubRefRepairs({ limit: 1 });
+    if (!replace?.active) {
+      throw new Error("Missing replacement");
+    }
+    await completeGitHubRefRepair(replace, {
+      commitShas: [rewrite],
+      commits: [],
+    });
+    expect(
+      (await db.query("select * from github_ref_memberships")).rows
+    ).toHaveLength(0);
+    await db.exec(
+      "update github_account_checkpoints set ref_backfill_since_at='2024-01-01'"
+    );
+    const [expanded] = await claimGitHubRefRepairs({ limit: 1 });
+    if (!expanded?.active) {
+      throw new Error("Missing expanded coverage");
+    }
+    expect(expanded.previousHeadSha).toBeUndefined();
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("the page clock catches missed publications and both day boundaries without waking idle workers", async () => {
+  const due = async (now: SQL) =>
+    (
+      await execute(
+        sql`select 1 where ${pageDispatchCondition(now).inlineParams()}`
+      )
+    ).length > 0;
+  await db.exec("insert into codex_public_revisions values ('views',1)");
+  expect(await due(time(3))).toBe(false);
+  expect(await due(time(4))).toBe(true);
+  await execute(
+    queuePages("github", { "/": "a", "/work": "w" }, "1", {
+      githubOrder: "1",
+      githubHead: "1",
+      githubDay: "2026-01-01",
+    })
+  );
+  await execute(
+    queuePages("codex", { "/": "b", "/tokens": "t" }, "1", {
+      codexDay: "2026-01-01",
+    })
+  );
+  for (const row of await claim(4)) {
+    await execute(finishPage(row, true));
+  }
+  expect(await due(time(9))).toBe(false);
+  for (const change of [
+    "update github_public_feed_head set feed_revision=2",
+    "update github_public_feed_head set ordering_revision=2",
+    "update github_public_feed_head set head_content_revision=2",
+    "update codex_public_revisions set revision=2",
+    "delete from public_page_refreshes where path='/work'",
+  ]) {
+    await db.exec(`begin; ${change}`);
+    expect(await due(time(9))).toBe(true);
+    expect(await dispatched()).toBe(false);
+    await db.exec("rollback");
+  }
+  expect(await due(time(18 * 60 + 29))).toBe(false);
+  expect(await due(time(18 * 60 + 34))).toBe(true);
+  await execute(
+    queuePages("github", { "/": "a", "/work": "w" }, "1", {
+      githubOrder: "1",
+      githubHead: "1",
+      githubDay: "2026-01-02",
+    })
+  );
+  expect(await due(time(18 * 60 + 39))).toBe(false);
+  expect(await due(time(24 * 60 + 4))).toBe(true);
+  await db.exec(
+    `update public_page_refreshes set versions=versions || '{"verifyAfter":"2026-01-01T00:05:00Z"}'::jsonb where path='/work'`
+  );
+  expect(await due(time(5))).toBe(true);
+  const [verify] = await claim(5);
+  expect(verify.path).toBe("/work");
+  await execute(finishPage(verify, true));
+  expect(await due(time(6))).toBe(false);
+});
+
+test("in-flight HTML stays valid after a metadata-only change, but a new digest retries", async () => {
+  await execute(
+    queuePages("github", { "/work": "w" }, "2", {
+      githubHead: "2",
+      githubOrder: "2",
+    })
+  );
+  const [first] = await claim(4);
+  await execute(
+    queuePages("github", { "/work": "w" }, "3", {
+      githubHead: "3",
+      githubOrder: "2",
+    })
+  );
+  await execute(
+    queuePages("github", { "/work": "stale" }, "3", {
+      githubHead: "2",
+      githubOrder: "2",
+    })
+  );
+  await execute(finishPage(first, true));
+  expect(await claim(9)).toHaveLength(0);
+  await execute(
+    queuePages("github", { "/work": "changed" }, "3", {
+      githubHead: "3",
+      githubOrder: "3",
+    })
+  );
+  expect(await claim(14)).toHaveLength(1);
 });

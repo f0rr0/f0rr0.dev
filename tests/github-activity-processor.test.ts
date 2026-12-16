@@ -1806,6 +1806,57 @@ describe("resumable current-head history", () => {
     env.GITHUB_TOKENS = JSON.stringify({ f0rr0: "test-token" });
   });
 
+  test("a verified linear extension stops on the old tip, while merges and gaps keep scanning", async () => {
+    const base = "c".repeat(40);
+    const reference = { ...row, previousHeadSha: base };
+    for (const kind of ["linear", "merge", "gap", "missing", "cycle"]) {
+      let calls = 0;
+      globalThis.fetch = mockFetch(async (_, init) => {
+        const { variables } = JSON.parse(await new Response(init?.body).text());
+        calls += 1;
+        if (calls > 1) {
+          expect(variables.checkParents).toBe(false);
+          return page("d".repeat(40), null);
+        }
+        expect(variables.checkParents).toBe(true);
+        const first = await page(headSha, "older", true).json();
+        const { nodes } = first.data.repository.object.history;
+        nodes[0].parents = {
+          totalCount: kind === "merge" ? 2 : 1,
+          nodes: [
+            { oid: kind === "gap" ? base.replaceAll("c", "e") : olderSha },
+          ],
+        };
+        nodes.push({
+          ...nodes[0],
+          oid: olderSha,
+          parents:
+            kind === "missing"
+              ? null
+              : {
+                  totalCount: 1,
+                  nodes: [{ oid: kind === "cycle" ? headSha : base }],
+                },
+        });
+        return Response.json(first);
+      });
+      const result = await fetchGitHubCurrentRefMembership(reference);
+      assert.ok("commits" in result);
+      if (kind === "linear") {
+        expect(calls).toBe(1);
+        expect(result.extendsHeadSha).toBe(base);
+        expect(result.commits.map(({ sha }) => sha)).toEqual([
+          olderSha,
+          headSha,
+        ]);
+      } else {
+        expect(calls).toBe(2);
+        expect(result.extendsHeadSha).toBeUndefined();
+        expect(result.commitShas).toEqual(["d".repeat(40), olderSha, headSha]);
+      }
+    }
+  });
+
   test("a deadline saves only complete pages and the next claim resumes in order", async () => {
     const cursors: (string | null)[] = [];
     globalThis.fetch = mockFetch(async (_, init) => {

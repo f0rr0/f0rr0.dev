@@ -10,7 +10,8 @@ import { buildPageMetadata } from "@/lib/page-metadata";
 
 export const metadata = buildPageMetadata(pages.tokens);
 
-export const revalidate = 300;
+// Changed versions are warmed within five minutes. This is outage recovery.
+export const revalidate = 3600;
 
 const TokensPage = async () => {
   if (!tokenPreferences.enabled) {

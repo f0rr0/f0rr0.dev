@@ -1,5 +1,4 @@
 import { env } from "@/env";
-import { publishGitHubActivity } from "@/lib/github-activity-feed";
 import { runGitHubActivityWorker } from "@/lib/github-activity-worker";
 import { workerBatchSizeFrom } from "@/lib/github-activity-worker-core";
 import { GITHUB_WORKER_EXECUTION_DURATION_MS } from "@/lib/github-cron-config";
@@ -22,7 +21,6 @@ export async function POST(request: Request) {
   if (batchSize === null) {
     return Response.json({ ok: false }, { status: 400 });
   }
-  const warmingDeadlineAt = Date.now() + maxDuration * 1000 - 1000;
 
   try {
     const activity = await runGitHubActivityWorker({
@@ -39,7 +37,6 @@ export async function POST(request: Request) {
             refLimit: 1,
           }),
     });
-    await publishGitHubActivity(warmingDeadlineAt);
     return Response.json({
       activity,
       ok: true,

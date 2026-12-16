@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import type { githubActivitySnapshots } from "../src/db/schema";
 import { mergeAnalyticsSnapshots } from "../src/lib/codex/analytics";
 import {
+  combineCodexDays,
   liveCodexSnapshot,
   mutableCodexStart,
   partitionCodexHistory,
@@ -57,6 +58,16 @@ test("daily storage round-trips explicit zeros, gaps, source units and archived 
   const restored = restoreCodexHistory(liveCodexSnapshot(snapshot), [
     ...days.values(),
   ]);
+  const ordered = [...days.entries()]
+    .toSorted(([a], [b]) => a.localeCompare(b))
+    .map(([, day]) => day);
+  const closed = combineCodexDays(ordered.slice(0, -1));
+  expect(
+    restoreCodexHistory(liveCodexSnapshot(snapshot), [
+      closed,
+      ...ordered.slice(-1),
+    ])
+  ).toEqual(restoreCodexHistory(liveCodexSnapshot(snapshot), ordered));
   expect(restored.dailyUsageBuckets).toEqual(snapshot.dailyUsageBuckets);
   expect(restored.cumulativeDailyUsageBuckets).toEqual(
     snapshot.cumulativeDailyUsageBuckets

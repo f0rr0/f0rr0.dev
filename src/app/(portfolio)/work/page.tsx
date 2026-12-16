@@ -9,7 +9,8 @@ import { getRequestDay } from "@/lib/server-time";
 
 export const metadata = buildPageMetadata(pages.work);
 
-export const revalidate = 300;
+// Changed versions are warmed within five minutes. This is outage recovery.
+export const revalidate = 3600;
 
 const WorkLogPage = async () => {
   const initialPage = await getInitialGitHubActivity();

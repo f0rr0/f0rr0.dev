@@ -178,12 +178,12 @@ test("racing publications store history and views under their actual transaction
     const preferences = JSON.stringify(tokenPreferences);
     expect(
       await readRuntimeCache<typeof closed>(
-        JSON.stringify(["codex-closed-history-v2", today, "1"])
+        JSON.stringify(["codex-closed-history-v3", today, "1"])
       )
     ).toBeNull();
     expect(
       await readRuntimeCache<typeof closed>(
-        JSON.stringify(["codex-closed-history-v2", today, "2"])
+        JSON.stringify(["codex-closed-history-v3", today, "2"])
       )
     ).toEqual({ ...closed, historyRevision: "2" });
     expect(
