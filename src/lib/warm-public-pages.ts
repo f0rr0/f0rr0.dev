@@ -121,7 +121,6 @@ export const flushPublicPages = async (deadlineAt: number) => {
         visibility === undefined &&
         !row.urgent &&
         row.versions.verifyAfter !== undefined &&
-        Date.parse(row.versions.verifyAfter) <= Date.now() &&
         (await warmPublicPage(row, deadlineAt, true))
       ) {
         await getDatabase().execute(finishPage(row, true));
