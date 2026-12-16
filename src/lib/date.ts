@@ -40,11 +40,19 @@ export const formatDate = (
 export const dateKey = (
   value: Date | string,
   timeZone = sitePreferences.timeZone
-) =>
-  new Intl.DateTimeFormat("en-CA", {
-    timeZone:
-      typeof value === "string" && calendarDate.test(value) ? "UTC" : timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(value));
+) => {
+  const zone =
+    typeof value === "string" && calendarDate.test(value) ? "UTC" : timeZone;
+  const key = `calendar:${zone}`;
+  let formatter = dateFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    dateFormatters.set(key, formatter);
+  }
+  return formatter.format(new Date(value));
+};

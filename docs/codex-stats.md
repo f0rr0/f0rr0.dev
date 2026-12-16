@@ -41,9 +41,12 @@ these in `.env.local` for local administration and in Vercel for the deployment:
 The job calls `POST /api/cron/codex-stats` at minutes 7, 22, 37, and 52 each hour,
 using `Authorization: Bearer <CRON_SECRET>`. Check the job in Supabase Cron and
 `codex_accounts.snapshot_at` after it runs. Changes to the displayed totals or chart queue Home
-for the next ten-minute refresh. Changes to the detail views queue Tokens at
-minutes 29 and 59 UTC. A backfill that only changes history leaves Home alone.
-Both pages also expire after five minutes. Pages already open update when reloaded.
+for the next five-minute refresh. Changes to the detail views queue Tokens
+on the same schedule. A backfill that only changes history leaves Home alone.
+The cache combines closed history once per account, UTC day and history revision.
+The two most recent days are read alongside the current accounts on a cache miss.
+Timed regeneration remains available hourly for recovery. Pages already open
+update when reloaded.
 
 A 401 response means the route's bearer secret is missing or incorrect. A 503
 means sync failed; inspect the server's `codex_stats` error and check the database

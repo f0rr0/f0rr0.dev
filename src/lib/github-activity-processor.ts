@@ -81,7 +81,13 @@ export interface GitHubRefRepairProgress extends GitHubActivityPushObservationSo
   repository: string;
 }
 
+export interface GitHubRefMembershipSource extends GitHubActivityPushObservationSource {
+  // Set only when every returned commit is a verified linear extension.
+  extendsHeadSha?: string;
+}
+
 export interface GitHubCurrentRefMembershipReference {
+  previousHeadSha?: string;
   progress: GitHubRefRepairProgress | null;
   account: TrackedGitHubAccount;
   coverageSinceAt: Date;
@@ -1068,6 +1074,43 @@ const compareCommitValuesWithToken = async (
     options
   );
 
+// A history cursor alone cannot prove reachability after a force push.
+// Stop only for a contiguous single-parent chain rooted at the requested
+// head. A merge, gap or missing parent falls back to the full paginated read.
+const linearExtension = (
+  nodes: readonly unknown[],
+  head: string,
+  base: string
+) => {
+  let expected = head;
+  const seen = new Set<string>();
+  for (const [index, node] of nodes.entries()) {
+    if (!isObject(node) || node.oid !== expected || seen.has(expected)) {
+      return null;
+    }
+    seen.add(expected);
+    const { parents } = node;
+    if (
+      !isObject(parents) ||
+      parents.totalCount !== 1 ||
+      !Array.isArray(parents.nodes) ||
+      parents.nodes.length !== 1
+    ) {
+      return null;
+    }
+    const [parent] = parents.nodes;
+    const sha = isObject(parent) ? commitShaFrom(parent.oid) : null;
+    if (sha === null || seen.has(sha)) {
+      return null;
+    }
+    if (sha === base) {
+      return index + 1;
+    }
+    expected = sha;
+  }
+  return null;
+};
+
 // GitHub cannot compare the all-zero SHA used for a new branch. GraphQL's
 // cursor lets us request exactly the observed number of commits when legacy
 // payloads include it, or reachable history back to the account's fixed
@@ -1077,7 +1120,8 @@ async function* newBranchHistoryPages(
   row: GitHubActivityPushObservationReference,
   token: string,
   options: GitHubProviderRequestOptions,
-  cursors: readonly string[] = []
+  cursors: readonly string[] = [],
+  previousHeadSha?: string
 ) {
   const { expectedCommitCount } = row;
   const historySinceAt =
@@ -1099,13 +1143,14 @@ async function* newBranchHistoryPages(
       "The stored GitHub repository reference is invalid."
     );
   }
-  const query = `query NewBranchCommits($owner: String!, $name: String!, $oid: GitObjectID!, $pageSize: Int!, $cursor: String, $since: GitTimestamp, $until: GitTimestamp) {
+  const query = `query NewBranchCommits($owner: String!, $name: String!, $oid: GitObjectID!, $pageSize: Int!, $cursor: String, $since: GitTimestamp, $until: GitTimestamp, $checkParents: Boolean!) {
     repository(owner: $owner, name: $name) {
       object(oid: $oid) {
         ... on Commit {
           history(first: $pageSize, after: $cursor, since: $since, until: $until) {
             nodes {
               oid
+              parents(first: 1) @include(if: $checkParents) { totalCount nodes { oid } }
               message
               authoredDate
               committedDate
@@ -1122,15 +1167,17 @@ async function* newBranchHistoryPages(
   let cursor = cursors.at(-1) ?? null;
   const visitedCursors = new Set(cursors);
   while (true) {
+    const base = cursor === null ? previousHeadSha : undefined;
     const pageSize =
-      expectedCommitCount === null
-        ? 100
-        : Math.min(100, expectedCommitCount - count);
+      base === undefined
+        ? Math.min(100, (expectedCommitCount ?? Infinity) - count)
+        : 16;
     const response = await fetchGitHub(githubApiUrl("/graphql"), {
       body: JSON.stringify({
         query,
         variables: {
           cursor,
+          checkParents: base !== undefined,
           name,
           oid: row.afterSha,
           owner,
@@ -1176,8 +1223,12 @@ async function* newBranchHistoryPages(
         "GitHub returned incomplete new-branch history."
       );
     }
+    const prefix =
+      base === undefined
+        ? null
+        : linearExtension(history.nodes, row.afterSha, base);
     const values: unknown[] = [];
-    for (const node of history.nodes) {
+    for (const node of history.nodes.slice(0, prefix ?? history.nodes.length)) {
       if (!isObject(node)) {
         throw new ActivityProcessingError(
           "source_incomplete",
@@ -1197,6 +1248,10 @@ async function* newBranchHistoryPages(
         html_url: node.url,
         sha: node.oid,
       });
+    }
+    if (prefix !== null) {
+      yield { cursor: null, values, extendsHeadSha: base };
+      return;
     }
     count += values.length;
     const needsNextPage =
@@ -1540,7 +1595,9 @@ const refHistoryWithToken = async (
   row: GitHubCurrentRefMembershipReference,
   token: string,
   options: RefHistoryOptions
-) => {
+): Promise<
+  GitHubRefMembershipSource | { progress: GitHubRefRepairProgress }
+> => {
   const reference = refHistoryReference(row);
   const repository = repositoryReferenceFrom(reference);
   const coverageSinceAt = row.coverageSinceAt.toISOString();
@@ -1565,8 +1622,20 @@ const refHistoryWithToken = async (
       reference,
       token,
       options,
-      cursors
+      cursors,
+      row.previousHeadSha
     )) {
+      if (page.extendsHeadSha !== undefined) {
+        const extension = pushSourceFromValues(
+          repository,
+          page.values.toReversed()
+        );
+        validateGitHubPushObservationCommitShas(
+          reference,
+          extension.commitShas
+        );
+        return { ...extension, extendsHeadSha: page.extendsHeadSha };
+      }
       const source = pushSourceFromValues(repository, page.values);
       for (const sha of source.commitShas) {
         if (seen.has(sha)) {

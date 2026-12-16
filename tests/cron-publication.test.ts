@@ -9,6 +9,8 @@ import * as tokenSync from "../src/lib/codex/sync";
 import * as workViews from "../src/lib/github-activity-feed";
 import * as workWorker from "../src/lib/github-activity-worker";
 import * as summaryWorker from "../src/lib/github-work-unit-summary-worker";
+import * as pageStore from "../src/lib/public-page-store";
+import * as pageWarmer from "../src/lib/warm-public-pages";
 import { env } from "./helpers";
 
 const secret = "test-cron-secret-with-at-least-32-characters";
@@ -89,7 +91,7 @@ test("Codex checks publication after every successful sync, including zero updat
   }
 });
 
-test("GitHub workers check publication even without a projection or a new summary claim", async () => {
+test("GitHub workers leave page reads to the revision-aware publisher", async () => {
   env.CRON_SECRET = secret;
   const stage = {
     claimed: 0,
@@ -127,7 +129,7 @@ test("GitHub workers check publication even without a projection or a new summar
     expect(await failure.json()).toEqual({ ok: false, error: "Error" });
     expect(publish).not.toHaveBeenCalled();
     expect((await syncWork(request("github-worker"))).status).toBe(200);
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).not.toHaveBeenCalled();
     expect((await syncWork(request("github-worker?batch=2"))).status).toBe(200);
     expect(worker).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -136,12 +138,42 @@ test("GitHub workers check publication even without a projection or a new summar
         refLimit: 1,
       })
     );
-    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish).not.toHaveBeenCalled();
     expect((await summarizeWork(request("github-summary"))).status).toBe(200);
-    expect(publish).toHaveBeenCalledTimes(3);
+    expect(publish).not.toHaveBeenCalled();
   } finally {
     worker.mockRestore();
     summary.mockRestore();
     publish.mockRestore();
+  }
+});
+
+test("the publisher reads only stale sources and prioritizes urgent invalidation", async () => {
+  const environment = env.VERCEL_ENV;
+  env.VERCEL_ENV = "production";
+  env.CRON_SECRET = secret;
+  const due = spyOn(pageStore, "missingPageSources");
+  const github = spyOn(workViews, "publishGitHubActivity").mockResolvedValue();
+  const codex = spyOn(tokenViews, "publishCodexStats").mockResolvedValue();
+  const flush = spyOn(pageWarmer, "flushPublicPages").mockResolvedValue(1);
+  try {
+    for (const source of ["github", "codex", "urgent", "neither"]) {
+      due.mockResolvedValue({
+        github: source === "github" || source === "urgent",
+        codex: source === "codex" || source === "urgent",
+        urgent: source === "urgent",
+      });
+      expect((await flushPages(request("public-pages"))).status).toBe(200);
+      expect(github).toHaveBeenCalledTimes(source === "github" ? 1 : 0);
+      expect(codex).toHaveBeenCalledTimes(source === "codex" ? 1 : 0);
+      github.mockClear();
+      codex.mockClear();
+    }
+    expect(flush).toHaveBeenCalledTimes(4);
+  } finally {
+    env.VERCEL_ENV = environment;
+    for (const mock of [due, github, codex, flush]) {
+      mock.mockRestore();
+    }
   }
 });

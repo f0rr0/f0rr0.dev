@@ -9,7 +9,10 @@ import {
   codexUsageDays,
 } from "@/db/codex-schema";
 import { buildTokenDetails, utcOffset } from "@/lib/codex/analytics";
-import { restoreCodexHistory } from "@/lib/codex/daily-history";
+import {
+  combineCodexDays,
+  restoreCodexHistory,
+} from "@/lib/codex/daily-history";
 import { buildPublicCodexStats } from "@/lib/codex/stats";
 
 type ReadDatabase = Pick<
@@ -60,8 +63,8 @@ const readClosedDays = async (database: ReadDatabase, today: string) =>
       )
     );
 
-export const readClosedCodexHistory = async (today: string) =>
-  await getDatabase().transaction(
+export const readClosedCodexHistory = async (today: string) => {
+  const { rows, ...revision } = await getDatabase().transaction(
     async (transaction) => ({
       ...(await readCodexPublicRevision(today, transaction)),
       today,
@@ -69,6 +72,19 @@ export const readClosedCodexHistory = async (today: string) =>
     }),
     { accessMode: "read only", isolationLevel: "repeatable read" }
   );
+  // Merge the immutable prefix once per history revision. The two mutable
+  // days still come from the same transaction as the current accounts.
+  return {
+    ...revision,
+    rows: Array.from(
+      Map.groupBy(rows, (row) => row.accountId),
+      ([accountId, days]) => ({
+        accountId,
+        payload: combineCodexDays(days.map((row) => row.payload)),
+      })
+    ),
+  };
+};
 
 export type ClosedCodexHistory = Awaited<
   ReturnType<typeof readClosedCodexHistory>

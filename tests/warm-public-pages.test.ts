@@ -41,7 +41,9 @@ test("production queues only successful, bounded reads without failing ingestion
     expect(queue).not.toHaveBeenCalled();
     late.resolve({ versions: { "/": "abc" }, revision: "1" });
     await preparePageRefresh("github", read, Date.now() + 10_000);
-    expect(queue.mock.calls).toEqual([["github", { "/": "abc" }, "1"]]);
+    expect(queue.mock.calls).toEqual([
+      ["github", { "/": "abc" }, "1", undefined],
+    ]);
     queue.mockRejectedValueOnce(new Error("offline"));
     await preparePageRefresh("github", read, Date.now() + 10_000);
     expect(queue).toHaveBeenCalledTimes(2);

@@ -30,7 +30,8 @@ import { getRequestDay } from "@/lib/server-time";
 
 export const metadata = buildPageMetadata(pages.home);
 
-export const revalidate = 300;
+// Changed versions are warmed within five minutes. This is outage recovery.
+export const revalidate = 3600;
 
 const OpenSource = ({ github }: Readonly<{ github: GitHubProfile }>) => {
   const projects = github.projects

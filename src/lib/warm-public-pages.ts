@@ -9,7 +9,7 @@ import {
   finishPage,
   requestPageRefresh,
 } from "@/lib/public-page-store";
-import type { PageRefresh, Source } from "@/lib/public-page-store";
+import type { PageRefresh, Source, PageStamps } from "@/lib/public-page-store";
 import {
   PUBLIC_PATHS,
   VISIBILITY_REVISION_KEY,
@@ -23,7 +23,11 @@ type Versions = Partial<Record<PublicPath, string>>;
 
 export const preparePageRefresh = async (
   source: Source,
-  readVersions: () => Promise<{ versions: Versions; revision: string } | null>,
+  readVersions: () => Promise<{
+    versions: Versions;
+    revision: string;
+    stamps?: PageStamps;
+  } | null>,
   deadlineAt: number
 ) => {
   const timeoutMs = deadlineAt - Date.now() - 1000;
@@ -33,11 +37,16 @@ export const preparePageRefresh = async (
   try {
     const snapshot = await readPublicSnapshot(readVersions, timeoutMs);
     if (snapshot !== null) {
-      await requestPageRefresh(source, snapshot.versions, snapshot.revision);
+      await requestPageRefresh(
+        source,
+        snapshot.versions,
+        snapshot.revision,
+        snapshot.stamps
+      );
     }
   } catch (error) {
     // Successful ingestion must survive a failed warm. The next sync or
-    // hourly sweep retries, and timed ISR remains available.
+    // next publication slot retries, and timed ISR remains available.
     reportOperationalError("public_page_prepare", error);
   }
 };
@@ -61,7 +70,8 @@ const matches = (html: string, { versions }: PageRefresh) => {
 
 export const warmPublicPage = async (
   claim: PageRefresh,
-  deadlineAt: number
+  deadlineAt: number,
+  verifyOnly = false
 ) => {
   const timeoutMs = Math.min(10_000, deadlineAt - Date.now());
   if (env.VERCEL_ENV !== "production" || timeoutMs <= 0) {
@@ -77,6 +87,9 @@ export const warmPublicPage = async (
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok || !matches(await response.text(), claim)) {
+      if (verifyOnly) {
+        return false;
+      }
       throw new Error("Page did not return the requested version");
     }
     return true;
@@ -100,14 +113,32 @@ export const flushPublicPages = async (deadlineAt: number) => {
   if (visibility !== undefined) {
     await writeRuntimeCache(VISIBILITY_REVISION_KEY, visibility);
   }
-  for (const row of rows) {
+  // A new build may already contain the queued data. Check its canonical
+  // HTML once before invalidating. Visibility revocations always go first.
+  const unverified = await Promise.all(
+    rows.map(async (row) => {
+      if (
+        visibility === undefined &&
+        !row.urgent &&
+        row.versions.verifyAfter !== undefined &&
+        Date.parse(row.versions.verifyAfter) <= Date.now() &&
+        (await warmPublicPage(row, deadlineAt, true))
+      ) {
+        await getDatabase().execute(finishPage(row, true));
+        return null;
+      }
+      return row;
+    })
+  );
+  const changed = unverified.filter((row) => row !== null);
+  for (const row of changed) {
     revalidatePath(row.path);
   }
   // Next applies route-handler invalidations after the response. A failed
   // request or an abandoned lease leaves the latest version pending.
   after(async () => {
     await Promise.all(
-      rows.map(async (row) => {
+      changed.map(async (row) => {
         const success = await warmPublicPage(row, deadlineAt);
         await getDatabase().execute(finishPage(row, success));
       })

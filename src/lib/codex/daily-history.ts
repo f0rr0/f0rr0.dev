@@ -92,17 +92,15 @@ export const liveCodexSnapshot = (
   analytics: { pluginLogos: snapshot.analytics?.pluginLogos },
 });
 
-export const restoreCodexHistory = (
-  live: CodexAccountSnapshot,
+export const combineCodexDays = (
   days: readonly CodexUsageDay[]
-): CodexAccountSnapshot => {
+): CodexUsageDay => {
   let analytics: AnalyticsSnapshot = {};
   for (const day of days) {
     analytics = mergeAnalyticsSnapshots(analytics, day.analytics ?? {});
   }
   return {
-    ...live,
-    analytics: { ...analytics, pluginLogos: live.analytics?.pluginLogos },
+    analytics,
     dailyUsageBuckets: days.some((day) => day.dailyUsageBuckets !== null)
       ? days
           .flatMap((day) => day.dailyUsageBuckets ?? [])
@@ -115,6 +113,21 @@ export const restoreCodexHistory = (
           .flatMap((day) => day.cumulativeDailyUsageBuckets ?? [])
           .toSorted((a, b) => a.startDate.localeCompare(b.startDate))
       : null,
+  };
+};
+
+export const restoreCodexHistory = (
+  live: CodexAccountSnapshot,
+  days: readonly CodexUsageDay[]
+): CodexAccountSnapshot => {
+  const history = combineCodexDays(days);
+  return {
+    ...live,
+    ...history,
+    analytics: {
+      ...history.analytics,
+      pluginLogos: live.analytics?.pluginLogos,
+    },
   };
 };
 

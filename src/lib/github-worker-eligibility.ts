@@ -118,29 +118,31 @@ export const availableLease = (now: Clock) =>
     lte(githubRepositoryRefs.repairLeaseUntil, now)
   );
 
+const refChanged = (coverageSinceAt: Clock | null) =>
+  or(
+    isNull(githubRefGenerations.headSha),
+    ne(githubRefGenerations.headSha, githubRepositoryRefs.headSha),
+    ne(
+      githubRefGenerations.branchLineageId,
+      githubRepositoryRefs.branchLineageId
+    ),
+    coverageSinceAt === null
+      ? undefined
+      : gt(githubRefGenerations.coverageSinceAt, coverageSinceAt)
+  );
+
 const desiredRefNeedsRepair = (coverageSinceAt: Clock | null) =>
   or(
     and(
       eq(githubRepositoryRefs.active, true),
       eq(githubRepositoryRefs.projectionRelevant, true),
-      // A completed inventory may retire a deleted or inaccessible repository.
-      // Keep webhook-only repos, fresh observations and other accounts' access.
-      sql`coalesce((
+      // Check the catalog only for mismatched heads. Otherwise the planner
+      // can run a correlated inventory scan for every healthy ref.
+      sql`case when ${refChanged(coverageSinceAt)} then coalesce((
         select bool_or(c.active_access or c.observed_at < ${githubRepositoryRefs.lastObservedAt})
         from public.${githubAccountRepositoryCatalogs} c
         where c.repository_id = ${githubRepositoryRefs.repositoryId}
-      ), true)`,
-      or(
-        isNull(githubRefGenerations.headSha),
-        ne(githubRefGenerations.headSha, githubRepositoryRefs.headSha),
-        ne(
-          githubRefGenerations.branchLineageId,
-          githubRepositoryRefs.branchLineageId
-        ),
-        coverageSinceAt === null
-          ? undefined
-          : gt(githubRefGenerations.coverageSinceAt, coverageSinceAt)
-      )
+      ), true) else false end`
     ),
     and(
       eq(githubRepositoryRefs.active, false),

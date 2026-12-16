@@ -32,7 +32,7 @@ const viewsKey = (
     revision.historyRevision,
   ]);
 const historyKey = (today: string, historyRevision: string) =>
-  JSON.stringify(["codex-closed-history-v2", today, historyRevision]);
+  JSON.stringify(["codex-closed-history-v3", today, historyRevision]);
 
 const getViews = cache(async () => {
   if (!tokenPreferences.enabled || !isDatabaseConfigured()) {
@@ -141,6 +141,7 @@ export const publishCodexStats = async (deadlineAt: number) => {
   await preparePageRefresh(
     "codex",
     async () => {
+      const codexDay = new Date().toISOString().slice(0, 10);
       const snapshot = await getViews();
       if (snapshot === null) {
         return null;
@@ -151,6 +152,7 @@ export const publishCodexStats = async (deadlineAt: number) => {
       } = tokenPageFrom(snapshot);
       return {
         revision: snapshot.viewsRevision,
+        stamps: { codexDay },
         versions: {
           ...(tokenPreferences.homepagePreview && stats !== null
             ? { "/": tokenPreviewVersion(stats) }

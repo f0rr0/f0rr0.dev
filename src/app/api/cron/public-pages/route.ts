@@ -1,5 +1,8 @@
 import { env } from "@/env";
+import { publishCodexStats } from "@/lib/codex/public-stats";
+import { publishGitHubActivity } from "@/lib/github-activity-feed";
 import { reportOperationalError } from "@/lib/operational-error";
+import { missingPageSources } from "@/lib/public-page-store";
 import { hasBearerSecret } from "@/lib/request-auth";
 import { flushPublicPages } from "@/lib/warm-public-pages";
 
@@ -10,9 +13,18 @@ export async function POST(request: Request) {
     return Response.json({ ok: false }, { status: 401 });
   }
   try {
-    const claimed = await flushPublicPages(
-      Date.now() + maxDuration * 1000 - 1000
-    );
+    const deadline = Date.now() + maxDuration * 1000 - 1000;
+    if (env.VERCEL_ENV === "production") {
+      const due = await missingPageSources();
+      if (!due.urgent) {
+        const prepareBy = deadline - 15_000;
+        await Promise.all([
+          due.github ? publishGitHubActivity(prepareBy) : undefined,
+          due.codex ? publishCodexStats(prepareBy) : undefined,
+        ]);
+      }
+    }
+    const claimed = await flushPublicPages(deadline);
     return Response.json({ ok: true, claimed });
   } catch (error) {
     const errorName = reportOperationalError("public_pages", error);
