@@ -1,0 +1,95 @@
+export const metadata = {
+  title: "How to Control Hinge from Claude or ChatGPT",
+  date: "2026-12-16",
+  author: "Sid Jain",
+  summary:
+    "I built Hinge MCP so you can open your Hinge inbox, draft and send replies, edit your profile and Like a photo in Discover from Claude or ChatGPT Desktop.",
+  tags: ["hinge", "mcp", "claude", "chatgpt", "reverse-engineering"],
+  draft: false,
+};
+
+> Show me my active Hinge chats.
+
+That’s a message you can type into Claude Desktop or ChatGPT Desktop once you [connect Hinge MCP](#connect-your-account). Your Hinge inbox comes up right there. Pick a match, pull up your conversation and ask for help with a reply. Once you’re happy with the wording, you can send it on Hinge without leaving the chat.
+
+I built [Hinge MCP](https://f0rr0.github.io/hinge-mcp/) so I could get a second opinion on a two-line reply without taking screenshots of the entire conversation. You can also check your incoming Likes, edit your profile and Like a photo in Discover.
+
+<figure className="article-wide">
+  <video
+    aria-label="Using Hinge MCP in Claude Desktop"
+    className="h-auto w-full rounded-lg"
+    controls
+    crossOrigin="anonymous"
+    playsInline
+    preload="none"
+    poster="https://f0rr0.github.io/hinge-mcp/media/poster.jpg"
+    width={1920}
+    height={1080}
+  >
+    <source src="https://f0rr0.github.io/hinge-mcp/media/hinge-mcp-demo.mp4" type="video/mp4" />
+    <track kind="captions" src="https://f0rr0.github.io/hinge-mcp/media/hinge-mcp-demo.vtt" srcLang="en" label="English" default />
+  </video>
+  <figcaption>
+    <a href="https://f0rr0.github.io/hinge-mcp/#demo">Watch the 32-second demo</a> to see me go from signing in to sending a reply in Claude Desktop.
+  </figcaption>
+</figure>
+
+## From “sometime” to Wednesday at seven
+
+There’s a chat in the demo that ends with “We should play trivia sometime.” I like this example because both people can be quite keen to go and still spend the rest of their lives waiting for sometime.
+
+Here’s what I’d ask in ChatGPT after picking that match.
+
+> Read our last few messages. What did we both want to do? I’m free on Wednesday at seven. Draft a one-line invite.
+
+The suggestion in the demo is “Want to team up for pub trivia Wednesday at seven?” The trivia comes from the conversation. Wednesday at seven is the bit I have to supply.
+
+If the wording sounds a little too organised for me, I can paste in a few texts I wrote and ask for a rewrite. In the demo I use my own lines from a WhatsApp export.
+
+There’s a [rule in the writing instructions](https://github.com/f0rr0/hinge-mcp/blob/6bcd829127598400f61ba6bd987d24b6a1e41f79/apps/hinge-mcp/skills/write-like-me/SKILL.md) I’m quite fond of. A line Claude wrote still counts as assisted writing even if I sent it. Otherwise “make it sound like me” would eventually produce a remarkably good impression of Claude.
+
+The draft stays between me and the assistant until I ask it to send specific words to a specific match. Say I’m talking to Sam. I’d go with something like this.
+
+> Send Sam “pub trivia on wednesday at 7? i’ll cover the music round”
+
+Hinge MCP checks the conversation again before sending. If a new message has arrived, it stops so I can read it first. It would be a shame to invite Sam out on Wednesday immediately after they’ve told me they’re away all week.
+
+<Image
+  src="./two-messages.webp"
+  alt="A man on a balcony pauses with a second paper plane in his hand as the first flies towards a woman looking up from her phone."
+/>
+
+## Edit your profile and Like a photo
+
+> Show me my Hinge prompts. Which answer gives someone the least to reply to?
+
+Claude can read the answers on your profile. Work on one together, then ask it to save the version you pick directly to Hinge. In the demo, my answer to “A life goal of mine” ends up being “To be in one of those dance-off videos. Ideally dancing, but I’d happily be the hype man.”
+
+You can also ask either assistant to “show me the current profile in Discover and their first photo”. The photo appears in the chat. If you like it, “Like this photo” sends a Like on that particular photo. You can include a comment too.
+
+For a new match, the question works just as well in reverse.
+
+> Pull up their profile. Which prompt gives me the most to work with? Help me write an opener.
+
+## Connect your account
+
+Hinge MCP runs on your computer. I [reverse engineered Hinge](/writing/i-wanted-a-queue-not-a-matchmaker) to bring profiles, photos and chat history together, then made those tools available to Claude and ChatGPT through the Model Context Protocol (MCP).
+
+It’s unofficial. [Hinge’s terms](https://hinge.co/terms) prohibit unauthorised integrations and using one can cost you your account. If Hinge’s anti-bot checks block an action, the assistant is [instructed to stop](https://github.com/f0rr0/hinge-mcp/blob/6bcd829127598400f61ba6bd987d24b6a1e41f79/apps/hinge-mcp/skills/hinge-safe-use/SKILL.md). Your AI provider can see the details you ask the assistant to read, so get permission before sharing someone else’s messages.
+
+**Claude Desktop on macOS.** Open the [Hinge MCP extension](https://github.com/f0rr0/hinge-mcp/releases/latest/download/hinge-mcp.mcpb) in Claude Desktop and select **Install**. The [release page](https://github.com/f0rr0/hinge-mcp/releases/latest) also has the optional writing skills I use in the demo.
+
+**ChatGPT Desktop.** With [Bun](https://bun.com/docs/installation) 1.4.4 or later installed, run these two commands in your terminal.
+
+```sh
+bun add -g hinge-mcp
+hinge-mcp setup chatgpt
+```
+
+Restart ChatGPT Desktop and open a **local chat**. In either app, type “Sign in to Hinge” and follow the prompts. If you prefer to enter verification codes in your terminal, run `hinge-mcp login`.
+
+https://github.com/f0rr0/hinge-mcp
+
+Once you’re connected, here’s the first thing I’d try.
+
+> Show me my active Hinge chats. I’ll pick one. Help me turn something we’ve already talked about into a date.
