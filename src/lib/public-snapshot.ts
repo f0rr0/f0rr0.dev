@@ -1,7 +1,10 @@
-// A warm outage snapshot must not wait for the database's longer connection timeout.
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
+
+// Static generation can wait for the connection pool's 10s timeout and
+// the first query. A visitor with a warm outage snapshot only waits 1s.
 export const readPublicSnapshot = async <T>(
   read: () => Promise<T>,
-  timeoutMs = 1000
+  timeoutMs = process.env.NEXT_PHASE === PHASE_PRODUCTION_BUILD ? 12_000 : 1000
 ) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

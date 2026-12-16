@@ -321,7 +321,8 @@ Repository visibility changes supersede in-flight refreshes and bypass
 batching on the next minute tick. A failed warm, unmatched HTML or
 concurrent content change leaves the page pending.
 Check `public_page_refreshes` for pending paths and lease expiry. A production
-build schedules a check of the canonical HTML two minutes later. Timed
+build allows up to 12 seconds for a fresh snapshot and schedules a check of
+the canonical HTML two minutes later. Timed
 regeneration remains available hourly for recovery.
 Timeline payloads are read from the current projection and are never held in a
 shared response cache.
