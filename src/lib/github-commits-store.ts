@@ -376,14 +376,15 @@ const insertPushObservations = async (
   }
 
   const repositories = new Map<string, GitHubRepository>();
-  for (const { push } of inputs) {
+  for (const { push, source } of inputs) {
     if (
       new Set(push.commitShas).size !== push.commitShas.length ||
       push.commitShas.some((sha) => !/^[a-f0-9]{40}$/.test(sha))
     ) {
       throw new GitHubPushObservationEvidenceConflictError();
     }
-    if (!repositories.has(push.repository.id)) {
+    // A ref scan has already locked this repository by ID.
+    if (source !== "refs" && !repositories.has(push.repository.id)) {
       repositories.set(push.repository.id, push.repository);
     }
   }
@@ -725,6 +726,25 @@ const refKindRepositoryColumn = (kind: GitHubRepositoryRefKind) =>
     ? githubRepositories.headsLastReconciledAt
     : githubRepositories.tagsLastReconciledAt;
 
+// Only inventory and repository events verify metadata. A branch or tag list
+// must use the current facts without writing its cached snapshot back.
+const lockRefRepositories = async (
+  transaction: DatabaseTransaction,
+  ids: readonly string[],
+  kind: GitHubRepositoryRefKind
+) =>
+  await transaction
+    .select({
+      id: githubRepositories.id,
+      fullName: githubRepositories.fullName,
+      defaultBranch: githubRepositories.defaultBranch,
+      reconciledAt: refKindRepositoryColumn(kind),
+    })
+    .from(githubRepositories)
+    .where(inArray(githubRepositories.id, ids))
+    .orderBy(githubRepositories.id)
+    .for("update");
+
 const canonicalHeadRefName = (defaultBranch: string | null) =>
   defaultBranch === null ? null : `refs/heads/${defaultBranch}`;
 
@@ -832,17 +852,7 @@ export const advanceUnchangedGitHubHeads = async (input: {
   }
   const ids = input.repositories.map((repo) => repo.id);
   return await getDatabase().transaction(async (transaction) => {
-    const repositories = await transaction
-      .select({
-        id: githubRepositories.id,
-        fullName: githubRepositories.fullName,
-        defaultBranch: githubRepositories.defaultBranch,
-        reconciledAt: githubRepositories.headsLastReconciledAt,
-      })
-      .from(githubRepositories)
-      .where(inArray(githubRepositories.id, ids))
-      .orderBy(githubRepositories.id)
-      .for("update");
+    const repositories = await lockRefRepositories(transaction, ids, "head");
     const heads = and(
       inArray(githubRepositoryRefs.repositoryId, ids),
       eq(githubRepositoryRefs.kind, "head")
@@ -879,14 +889,9 @@ export const advanceUnchangedGitHubHeads = async (input: {
           lt(githubRepositoryRefs.lastObservedAt, input.scanStartedAt)
         )
       );
-    // A branch list confirms heads, not the cached inventory's visibility.
-    const observedAt = new Date();
     await transaction
       .update(githubRepositories)
-      .set({
-        headsLastReconciledAt: observedAt,
-        lastObservedAt: sql`greatest(${githubRepositories.lastObservedAt},${observedAt.toISOString()}::timestamptz)`,
-      })
+      .set({ headsLastReconciledAt: new Date() })
       .where(inArray(githubRepositories.id, ids));
     await updateLeasedRefCheckpoint(transaction, {
       account: input.account,
@@ -908,7 +913,7 @@ export const persistGitHubRepositoryRefPage = async (input: {
   nextPage: number | null;
   observedAt: Date;
   refs: readonly GitHubRepositoryRefSnapshot[];
-  repository: GitHubRepositoryFacts;
+  repository: GitHubRepository;
   scanStartedAt: Date;
 }): Promise<GitHubRepositoryRefIntakeResult> => {
   if (
@@ -925,11 +930,19 @@ export const persistGitHubRepositoryRefPage = async (input: {
 
   // oxlint-disable-next-line eslint/complexity -- One transaction owns stale-scan rejection, lineage assignment, ref publication, and its checkpoint.
   return await getDatabase().transaction(async (transaction) => {
-    await upsertGitHubRepository(
+    const [current] = await lockRefRepositories(
       transaction,
-      input.repository,
-      input.observedAt
+      [input.repository.id],
+      input.kind
     );
+    if (
+      current === undefined ||
+      current.fullName !== input.repository.fullName
+    ) {
+      throw new Error(
+        "The GitHub repository changed during the reference scan."
+      );
+    }
     const plannedLineages =
       input.kind === "head"
         ? planHeads(
@@ -937,17 +950,7 @@ export const persistGitHubRepositoryRefPage = async (input: {
             input.refs
           )
         : new Map<string, string>();
-    const [repositoryState] = await transaction
-      .select({
-        lastReconciledAt: refKindRepositoryColumn(input.kind),
-      })
-      .from(githubRepositories)
-      .where(eq(githubRepositories.id, input.repository.id))
-      .limit(1);
-    if (repositoryState === undefined) {
-      throw new Error("The GitHub repository checkpoint could not be read.");
-    }
-    const establishingBaseline = repositoryState.lastReconciledAt === null;
+    const establishingBaseline = current.reconciledAt === null;
     const existing =
       refNames.length === 0
         ? []
@@ -983,9 +986,7 @@ export const persistGitHubRepositoryRefPage = async (input: {
             );
     const existingByName = new Map(existing.map((ref) => [ref.refName, ref]));
     const knownActiveHeads = new Set(knownHeads.map((ref) => ref.headSha));
-    const canonicalRefName = canonicalHeadRefName(
-      input.repository.defaultBranch
-    );
+    const canonicalRefName = canonicalHeadRefName(current.defaultBranch);
     const isCanonicalIncomingRef =
       incomingCanonicalRefCondition(canonicalRefName);
     const incomingProjectionInputChanged =

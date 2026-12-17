@@ -297,8 +297,11 @@ The head scanner requests up to eight repositories together. Only complete,
 identity-checked branch lists qualify. Partial results and saved page cursors
 use REST pagination. When every branch, tip, lineage and canonical branch
 matches under lock, one transaction advances observation times and the leased
-cursor. Changes go through normal per-page reconciliation. The daily inventory
-requests projection only for changed repository facts and newly relevant heads.
+cursor. Changes go through normal per-page reconciliation. Both paths use
+the current repository record under lock. A branch list cannot overwrite newer
+visibility or default-branch facts or advance their verification time.
+The daily inventory requests projection only for changed repository facts
+and newly relevant heads.
 
 The Events job skips a slot when all accounts are paused or deferred. The
 factual worker runs at minute 02 UTC each hour for recovery. Other slots
