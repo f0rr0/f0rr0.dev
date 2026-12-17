@@ -14,6 +14,7 @@ import {
   advanceUnchangedGitHubHeads,
   persistGitHubRepositoryRefPage,
 } from "../src/lib/github-commits-store";
+import { GITHUB_REFS_EXECUTION_DURATION_MS } from "../src/lib/github-cron-config";
 import * as github from "../src/lib/github-reconciliation";
 import {
   checkpointGitHubRefRepair,
@@ -912,13 +913,26 @@ test("inventory scopes projections to changed facts and the scanner commits a wh
     await db.exec(
       "update github_repositories set heads_last_reconciled_at=now()"
     );
+    // A daily inventory can take more than five seconds. It must leave the
+    // normal scan budget available without extending the optional batch query.
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    inventory.mockImplementationOnce(async () => {
+      clock.mockReturnValue(start + 7000);
+      return repositories;
+    });
     const scan = await reconcileGitHubRepositoryRefBatch({
       account,
       kind: "head",
       token: "token",
-      deadlineAt: Date.now() + 15_000,
+      deadlineAt: start + GITHUB_REFS_EXECUTION_DURATION_MS,
+      forceInventoryRefresh: true,
       repositoryLimit: 8,
+    }).finally(() => {
+      clock.mockRestore();
     });
+    expect(inventory.mock.calls.at(-1)?.[2]?.deadlineAt).toBe(start + 13_000);
+    expect(pages.mock.calls[0]?.[2]).toBe(start + 7000 + 4000);
     expect(scan).toEqual({
       complete: true,
       knownCommits: 0,

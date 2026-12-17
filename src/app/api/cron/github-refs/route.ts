@@ -1,8 +1,8 @@
 import { env } from "@/env";
 import { reconcileGitHubRefs } from "@/lib/github-commits";
-import type { GITHUB_ROUTINE_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
+import type { GITHUB_REFS_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
 import {
-  GITHUB_CRON_EXECUTION_DURATION_MS,
+  GITHUB_REFS_EXECUTION_DURATION_MS,
   githubCronStatusFromFailedAccounts,
   githubRefRepositoryLimitFrom,
 } from "@/lib/github-cron-config";
@@ -10,8 +10,7 @@ import { reportOperationalError } from "@/lib/operational-error";
 import { hasBearerSecret } from "@/lib/request-auth";
 
 export const dynamic = "force-dynamic";
-export const maxDuration =
-  15 satisfies typeof GITHUB_ROUTINE_MAX_DURATION_SECONDS;
+export const maxDuration = 30 satisfies typeof GITHUB_REFS_MAX_DURATION_SECONDS;
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
@@ -32,7 +31,7 @@ export async function POST(request: Request) {
     return Response.json({ ok: false }, { status: 400 });
   }
 
-  const deadlineAt = Date.now() + GITHUB_CRON_EXECUTION_DURATION_MS;
+  const deadlineAt = Date.now() + GITHUB_REFS_EXECUTION_DURATION_MS;
   try {
     const result = await reconcileGitHubRefs({
       deadlineAt,

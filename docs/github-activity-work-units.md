@@ -291,8 +291,10 @@ Supabase Cron checks these schedules.
 | `/api/cron/github-worker`  | every 5 minutes, offset by 2 minutes  | 60-second request; default eight items per factual queue and one ref |
 | `/api/cron/github-summary` | every 3 minutes, if eligible          | 60-second request, at most one provider claim                        |
 | `/api/cron/public-pages`   | every minute, only for due pages      | 30-second request with a one-minute lease                            |
-| `/api/cron/github-refs`    | every 15 minutes, offset by 4 minutes | 15-second request; eight ref pages/repositories per account          |
+| `/api/cron/github-refs`    | every 15 minutes, offset by 4 minutes | 30-second request, eight ref pages/repositories per account          |
 
+The daily inventory and the head scan each have a 15-second ceiling within
+a shared 28-second deadline. Cached inventory does not extend the scan.
 The head scanner requests up to eight repositories together. Only complete,
 identity-checked branch lists qualify. Partial results and saved page cursors
 use REST pagination. When every branch, tip, lineage and canonical branch

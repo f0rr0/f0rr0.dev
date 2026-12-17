@@ -18,6 +18,7 @@ import {
   GITHUB_EVENTS_CRON_JOB,
   GITHUB_HEAD_REFS_CRON_JOB,
   GITHUB_REF_REPOSITORY_BATCH_SIZE,
+  GITHUB_REFS_HTTP_TIMEOUT_MS,
   GITHUB_SUMMARY_CRON_JOB,
   GITHUB_WORKER_HTTP_TIMEOUT_MS,
   GITHUB_WORKER_CRON_JOB,
@@ -202,7 +203,7 @@ export const supabaseCronJobsFrom = (
       ...GITHUB_HEAD_REFS_CRON_JOB,
       urlName: HEAD_REFS_URL_NAME,
       url: urls.headRefs,
-      timeout: GITHUB_CRON_EXECUTION_DURATION_MS,
+      timeout: GITHUB_REFS_HTTP_TIMEOUT_MS,
       enabled: githubEnabled,
     },
     {

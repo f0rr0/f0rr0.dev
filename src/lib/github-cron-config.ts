@@ -28,6 +28,13 @@ export const GITHUB_REF_REPOSITORY_BATCH_SIZE = 8;
 export const GITHUB_ROUTINE_MAX_DURATION_SECONDS = 15 as const;
 export const GITHUB_CRON_EXECUTION_DURATION_MS =
   GITHUB_ROUTINE_MAX_DURATION_SECONDS * 1000;
+// The daily inventory and the ref scan each get at most one routine budget.
+// Leave the final two seconds for finishing the lease and returning to pg_net.
+export const GITHUB_REFS_MAX_DURATION_SECONDS = 30 as const;
+export const GITHUB_REFS_HTTP_TIMEOUT_MS =
+  GITHUB_REFS_MAX_DURATION_SECONDS * 1000;
+export const GITHUB_REFS_EXECUTION_DURATION_MS =
+  GITHUB_REFS_HTTP_TIMEOUT_MS - 2000;
 export const GITHUB_WORKER_MAX_DURATION_SECONDS = 60 as const;
 // Leave time for snapshot publication and bounded page warming.
 export const GITHUB_WORKER_EXECUTION_DURATION_MS = 50 * 1000;

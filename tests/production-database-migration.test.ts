@@ -94,7 +94,14 @@ test("schedules only configured services while retaining disabled jobs for clean
     enabledNames({ ...github, OPENAI_API_KEY: "test-key" }, true)
   ).toHaveLength(6);
   expect(supabaseCronJobsFrom(environment, false)).toHaveLength(6);
-  for (const job of supabaseCronJobsFrom(github, true)) {
+  const jobs = supabaseCronJobsFrom(github, true);
+  expect(
+    jobs.find((job) => job.name.startsWith("github-head-refs-"))?.timeout
+  ).toBe(30_000);
+  expect(
+    jobs.find((job) => job.name.startsWith("github-events-"))?.timeout
+  ).toBe(15_000);
+  for (const job of jobs) {
     expect(new URL(job.url).origin).toBe("https://example.vercel.app");
   }
 });

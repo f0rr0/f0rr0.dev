@@ -15,6 +15,7 @@ import type {
   GitHubRepositoryRefKind,
   GitHubRefReconciliationLease,
 } from "@/lib/github-commits-store";
+import { GITHUB_CRON_EXECUTION_DURATION_MS } from "@/lib/github-cron-config";
 import {
   collectCompleteGitHubHeads,
   collectGitHubRepositoryRefPage,
@@ -24,6 +25,9 @@ import { loadGitHubRepositoryInventory } from "@/lib/github-repository-inventory
 const LEASE_PADDING_MS = 30_000;
 const INVENTORY_PUBLISH_RESERVE_MS = 2000;
 const MINIMUM_REQUEST_BUDGET_MS = 10_000;
+
+const phaseDeadline = (deadlineAt: number) =>
+  Math.min(deadlineAt, Date.now() + GITHUB_CRON_EXECUTION_DURATION_MS);
 
 export interface GitHubRefReconciliationBatchInput {
   account: TrackedGitHubAccount;
@@ -287,11 +291,14 @@ export const reconcileGitHubRepositoryRefBatch = async (
   const { deadlineAt } = input;
   const repositories = await loadGitHubRepositoryInventory({
     account: input.account,
-    deadlineAt: deadlineAt - INVENTORY_PUBLISH_RESERVE_MS,
+    deadlineAt:
+      phaseDeadline(deadlineAt - MINIMUM_REQUEST_BUDGET_MS) -
+      INVENTORY_PUBLISH_RESERVE_MS,
     forceRefresh: input.forceInventoryRefresh,
     token: input.token,
   });
-  const remainingDurationMs = remainingBatchDurationMs(input);
+  const scan = { ...input, deadlineAt: phaseDeadline(deadlineAt) };
+  const remainingDurationMs = remainingBatchDurationMs(scan);
   const lease = await acquireGitHubRefReconciliationLease({
     account: input.account,
     kind: input.kind,
@@ -303,7 +310,7 @@ export const reconcileGitHubRepositoryRefBatch = async (
   const { leaseToken } = lease;
   try {
     const result = await reconcilePages(
-      input,
+      scan,
       sortGitHubRefRepositories(repositories),
       lease
     );
