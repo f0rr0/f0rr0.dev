@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { tokenPreferences } from "@/content/tokens";
 import {
-  buildTokenDetails,
+  rankedPluginNames,
   fetchAnalytics,
   utcOffset,
 } from "@/lib/codex/analytics";
@@ -214,12 +214,7 @@ export const fetchCodexAccountSnapshot = async (
       ...(snapshot.topInvocations
         ?.filter(({ kind }) => kind === "plugin")
         .map(({ name }) => name) ?? []),
-      ...[7, 30, tokenPreferences.historyDays].flatMap(
-        (days) =>
-          buildTokenDetails([analytics], days, now)
-            .plugins?.rows.slice(0, tokenPreferences.rankingLimit)
-            .map((row) => row.name ?? row.label) ?? []
-      ),
+      ...rankedPluginNames(analytics, now),
     ]),
   ];
   const logos = await fetchPluginLogos(names, auth, fetcher);

@@ -43,13 +43,14 @@ export const claimCodexAccount = async (
     } = await transaction.execute<{
       id: string;
       snapshot: CodexAccountSnapshot | null;
+      providerAccountId: string | null;
       authJson: string;
     }>(sql`
       update ${codexAccounts} as account
       set sync_token = ${syncToken}::uuid, sync_until = clock_timestamp() + interval '5 minutes'
       where account.id = ${id} and account.enabled
         and (account.sync_until is null or account.sync_until < clock_timestamp())
-      returning account.id, account.snapshot,
+      returning account.id, account.snapshot, account.provider_account_id as "providerAccountId",
         (select decrypted_secret from vault.decrypted_secrets where name = ${AUTH_SECRET_PREFIX} || account.id) as "authJson"
     `);
     if (row === undefined) {
@@ -60,17 +61,13 @@ export const claimCodexAccount = async (
     }
     const providerAccountId = validateCodexAuthJson(row.authJson).tokens
       .account_id;
-    const [identity] = await transaction
-      .update(codexAccounts)
-      .set({ providerAccountId })
-      .where(
-        and(
-          eq(codexAccounts.id, id),
-          sql`(${codexAccounts.providerAccountId} is null or ${codexAccounts.providerAccountId} = ${providerAccountId})`
-        )
-      )
-      .returning({ id: codexAccounts.id });
-    if (identity === undefined) {
+    // The lease UPDATE holds this account's row lock until commit.
+    if (row.providerAccountId === null) {
+      await transaction
+        .update(codexAccounts)
+        .set({ providerAccountId })
+        .where(eq(codexAccounts.id, id));
+    } else if (row.providerAccountId !== providerAccountId) {
       throw new Error(`Codex account identity changed for ${id}.`);
     }
     const days = await transaction
@@ -83,7 +80,8 @@ export const claimCodexAccount = async (
         )
       );
     return {
-      ...row,
+      id: row.id,
+      authJson: row.authJson,
       syncToken,
       snapshot: row.snapshot
         ? restoreCodexHistory(
@@ -165,20 +163,19 @@ export const saveCodexAccount = async (
       ([day]) => day <= now.toISOString().slice(0, 10)
     );
     // Explicit backfills may fill missing days; an already closed day never changes.
-    for (const [day, payload] of days) {
+    if (days.length > 0) {
       await transaction
         .insert(codexUsageDays)
-        .values({
-          accountId: account.id,
-          day,
-          payload: mergeCodexDay(previous.get(day), payload),
-        })
+        .values(
+          days.map(([day, payload]) => ({
+            accountId: account.id,
+            day,
+            payload: mergeCodexDay(previous.get(day), payload),
+          }))
+        )
         .onConflictDoUpdate({
           target: [codexUsageDays.accountId, codexUsageDays.day],
-          set: {
-            payload: mergeCodexDay(previous.get(day), payload),
-            recordedAt: now,
-          },
+          set: { payload: sql`excluded.payload`, recordedAt: now },
           setWhere: gte(codexUsageDays.day, mutableStart),
         });
     }

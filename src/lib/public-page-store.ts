@@ -87,6 +87,15 @@ const codexBehind = (now: SQL) =>
 )`
     : sql`false`;
 
+export const codexPublicationDue = async () => {
+  const {
+    rows: [row],
+  } = await getDatabase().execute<{ due: boolean }>(
+    sql`select ${codexBehind(sql`now()`)} as due`
+  );
+  return row.due;
+};
+
 export const refreshDue = (now: SQL = sql`now()`) => sql`
   (lease_until is null or lease_until <= ${now})
   and (urgent or (pending and ${pageSlot(now)})

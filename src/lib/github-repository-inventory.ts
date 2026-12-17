@@ -174,7 +174,7 @@ const publishGitHubRepositoryInventory = async (
     }
 
     const currentRepositories = [...repositoriesById.values()];
-    await upsertGitHubRepositoryInventory(
+    const changed = await upsertGitHubRepositoryInventory(
       transaction,
       currentRepositories,
       claim.startedAt
@@ -212,7 +212,7 @@ const publishGitHubRepositoryInventory = async (
             githubAccountRepositoryCatalogs.repositoryId,
           ],
         });
-      await transaction
+      const promoted = await transaction
         .update(githubRepositoryRefs)
         .set({ projectionRelevant: true })
         .from(githubRepositories)
@@ -224,15 +224,19 @@ const publishGitHubRepositoryInventory = async (
               currentRepositories.map(({ id }) => id)
             ),
             eq(githubRepositoryRefs.kind, "head"),
+            eq(githubRepositoryRefs.projectionRelevant, false),
             isNotNull(githubRepositories.defaultBranch),
             sql`${githubRepositoryRefs.refName} = 'refs/heads/' || ${githubRepositories.defaultBranch}`
           )
-        );
+        )
+        .returning({ id: githubRepositoryRefs.repositoryId });
+      for (const { id } of promoted) {
+        changed.add(id);
+      }
     }
-    await requestGitHubWorkUnitProjection(
-      transaction,
-      currentRepositories.map(({ id }) => id)
-    );
+    if (changed.size > 0) {
+      await requestGitHubWorkUnitProjection(transaction, [...changed]);
+    }
   });
 };
 

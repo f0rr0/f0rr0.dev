@@ -10,6 +10,7 @@ import {
 } from "@/lib/codex/public-stats-store";
 import type { ClosedCodexHistory } from "@/lib/codex/public-stats-store";
 import { reportOperationalError } from "@/lib/operational-error";
+import { codexPublicationDue } from "@/lib/public-page-store";
 import {
   tokenDetailsVersion,
   tokenPreviewVersion,
@@ -51,16 +52,14 @@ const getViews = cache(async () => {
     await (bodyRead ??= readCodexPublicViews(today, closed));
   const healthyRead = (async () => {
     const revision = await readCodexPublicRevision(today);
-    const [versioned, fallback] = await Promise.all([
-      readRuntimeCache<PublicViews>(viewsKey(today, revision)),
-      fallbackRead,
-    ]);
+    const fallback = await fallbackRead;
     const covers = (value: PublicViews | null) =>
       value !== null &&
       BigInt(value.viewsRevision) >= BigInt(revision.viewsRevision) &&
       BigInt(value.historyRevision) >= BigInt(revision.historyRevision);
-    const cached = covers(fallback) ? fallback : versioned;
-    let value = cached;
+    let value = covers(fallback)
+      ? fallback
+      : await readRuntimeCache<PublicViews>(viewsKey(today, revision));
     if (!covers(value)) {
       let closed = await readRuntimeCache<ClosedCodexHistory>(
         historyKey(today, revision.historyRevision)
@@ -141,6 +140,9 @@ export const publishCodexStats = async (deadlineAt: number) => {
   await preparePageRefresh(
     "codex",
     async () => {
+      if (!(await codexPublicationDue())) {
+        return null;
+      }
       const codexDay = new Date().toISOString().slice(0, 10);
       const snapshot = await getViews();
       if (snapshot === null) {

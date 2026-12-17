@@ -81,7 +81,15 @@ test("Codex publication skips unchanged revisions and notices token-detail backf
   const original = env.VERCEL_ENV;
   env.VERCEL_ENV = "production";
   const request = spyOn(publication, "requestPageRefresh").mockResolvedValue();
+  const due = spyOn(publication, "codexPublicationDue").mockResolvedValue(
+    false
+  );
   try {
+    await publishCodexStats(Date.now() + 10_000);
+    expect(request).not.toHaveBeenCalled();
+    expect(state.revision).not.toHaveBeenCalled();
+    expect(state.cache.get).not.toHaveBeenCalled();
+    due.mockResolvedValue(true);
     await publishCodexStats(Date.now() + 10_000);
     for (const viewsRevision of ["9007199254740993", "9007199254740994"]) {
       state.revision.mockResolvedValue({ viewsRevision, historyRevision: "1" });
@@ -114,6 +122,7 @@ test("Codex publication skips unchanged revisions and notices token-detail backf
     expect(backfill["/tokens"]).not.toBe(versions["/tokens"]);
   } finally {
     request.mockRestore();
+    due.mockRestore();
     env.VERCEL_ENV = original;
     restore(state);
   }

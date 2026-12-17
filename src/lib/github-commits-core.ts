@@ -105,6 +105,7 @@ export const planGitHubBranchLineages = (
       .toSorted();
     const previousIsSoleActiveLineage =
       previous !== undefined &&
+      previous.headSha !== incoming.headSha &&
       (activeLineageCounts().get(previous.branchLineageId) ?? 0) <= 1;
     const branchLineageId =
       previous?.headSha === incoming.headSha

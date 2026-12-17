@@ -7,7 +7,10 @@ import type {
   GitHubRepositoryFacts,
   GitHubRepositoryInventoryFacts,
 } from "@/lib/github-commits-core";
-import { requestGitHubWorkUnitProjection } from "@/lib/github-work-unit-projection-state";
+import {
+  repositoryProjectionFields,
+  requestGitHubWorkUnitProjection,
+} from "@/lib/github-work-unit-projection-state";
 
 type DatabaseTransaction = Parameters<
   Parameters<ReturnType<typeof getDatabase>["transaction"]>[0]
@@ -272,8 +275,37 @@ export const upsertGitHubRepositoryInventory = async (
   repositories: readonly GitHubRepositoryInventoryFacts[],
   observedAt: Date
 ) => {
+  const changed = new Set<string>();
   if (repositories.length === 0) {
-    return;
+    return changed;
+  }
+  const previous = await transaction
+    .select(repositoryProjectionFields)
+    .from(githubRepositories)
+    .where(
+      inArray(
+        githubRepositories.id,
+        repositories.map((row) => row.id)
+      )
+    )
+    .orderBy(githubRepositories.id)
+    .for("update");
+  const byId = new Map(previous.map((row) => [row.id, row]));
+  for (const repo of repositories) {
+    const old = byId.get(repo.id);
+    // Verification time itself only matters when visibility first becomes known.
+    if (
+      !old ||
+      old.fullName !== repo.fullName ||
+      old.defaultBranch !== repo.defaultBranch ||
+      old.visibility !== repo.visibility ||
+      (old.factsVerifiedAt === null && repo.visibility !== null) ||
+      old.description !== repo.description ||
+      old.homepageUrl !== repo.homepageUrl ||
+      JSON.stringify(old.topics) !== JSON.stringify(repo.topics)
+    ) {
+      changed.add(repo.id);
+    }
   }
   await upsertGitHubRepositoryIdentity(transaction, repositories, observedAt);
   await upsertGitHubRepositoryFacts(
@@ -287,6 +319,7 @@ export const upsertGitHubRepositoryInventory = async (
     repositories,
     observedAt
   );
+  return changed;
 };
 
 export const upsertGitHubRepository = async (

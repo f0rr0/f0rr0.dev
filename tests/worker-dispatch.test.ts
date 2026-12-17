@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
 
 import { PGlite } from "@electric-sql/pglite";
 import { sql } from "drizzle-orm";
@@ -9,13 +10,17 @@ import { drizzle } from "drizzle-orm/pglite";
 import * as database from "../src/db/client";
 import { githubRepositoryRefs } from "../src/db/schema";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
+import { advanceUnchangedGitHubHeads } from "../src/lib/github-commits-store";
+import * as github from "../src/lib/github-reconciliation";
 import {
   checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
   completeGitHubRefRepair,
   deferGitHubRefRepair,
 } from "../src/lib/github-ref-membership-store";
+import { reconcileGitHubRepositoryRefBatch } from "../src/lib/github-ref-reconciliation-batch";
 import { refRepairOnConflict } from "../src/lib/github-ref-repair-state";
+import { loadGitHubRepositoryInventory } from "../src/lib/github-repository-inventory";
 import { PIPELINE_POLICY_DIGEST } from "../src/lib/github-work-unit-projection-state";
 import {
   eventsDispatchCondition,
@@ -51,11 +56,23 @@ beforeAll(async () => {
   await db.exec(`
     set time zone 'Asia/Kolkata';
     create table github_account_checkpoints (
-      account text,
-      paused boolean,
+      account text primary key,
+      paused boolean default false,
       ref_backfill_since_at timestamptz,
       events_next_poll_at timestamptz,
-      events_last_attempted_at timestamptz
+      events_last_attempted_at timestamptz,
+      head_ref_cursor_repository_id text,
+      head_ref_next_page integer,
+      head_ref_scan_started_at timestamptz,
+      head_ref_lease_token uuid,
+      head_ref_lease_until timestamptz,head_ref_cycle_started_at timestamptz,
+      head_ref_last_attempted_at timestamptz,head_ref_last_succeeded_at timestamptz,
+      events_etag text,events_last_succeeded_at timestamptz,gap_detected_at timestamptz,
+      gap_expected_event_id text,gap_oldest_available_event_id text,gap_state text,
+      latest_event_id text,pull_request_backfill_digest text,tag_ref_cursor_repository_id text,
+      tag_ref_cycle_started_at timestamptz,tag_ref_last_attempted_at timestamptz,
+      tag_ref_last_succeeded_at timestamptz,tag_ref_lease_token uuid,tag_ref_lease_until timestamptz,
+      tag_ref_next_page integer,tag_ref_scan_started_at timestamptz
     );
     create table codex_public_revisions (scope text,revision bigint);
     create table github_public_feed_head (
@@ -86,7 +103,14 @@ beforeAll(async () => {
       next_reconcile_at timestamptz,
       snapshot_id int
     );
-    create table github_account_repository_catalogs (repository_id text,active_access boolean,observed_at timestamptz);
+    create table github_repository_inventory_heads (
+      account_login text,account_user_id text primary key,completed_at timestamptz,
+      generation bigint default 0,updated_at timestamptz
+    );
+    create table github_account_repository_catalogs (
+      repository_id text,active_access boolean,observed_at timestamptz,
+      account_user_id text,inventory_generation bigint,unique(account_user_id,repository_id)
+    );
     create table github_repository_refs (
       first_observed_at timestamptz,
       last_observed_at timestamptz default '2026-01-01',
@@ -127,7 +151,14 @@ beforeAll(async () => {
       version_id int
     );
     create table github_work_unit_summary_attempts(repository_id text,state text);
-    create table github_repositories(id text,visibility text,default_branch text,full_name text,heads_last_reconciled_at timestamptz);
+    create table github_repositories(
+      id text primary key,visibility text,default_branch text,full_name text,
+      heads_last_reconciled_at timestamptz,last_observed_at timestamptz,
+      description text,first_observed_at timestamptz, facts_verified_at timestamptz,
+      inventory_verified_at timestamptz,homepage_url text,html_url text,owner_avatar_url text,
+      owner_id text,owner_login text,owner_type text,projection_request_token uuid,pushed_at timestamptz,
+      topics jsonb,tags_last_reconciled_at timestamptz
+    );
     create table github_activity_snapshots(repository_id text);
   `);
   for (const file of [
@@ -143,7 +174,7 @@ afterAll(async () => {
   await db.close();
 });
 beforeEach(async () => {
-  await db.exec(`truncate codex_public_revisions,github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
+  await db.exec(`truncate codex_public_revisions,github_repository_inventory_heads,github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
  github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
  github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
  github_repositories,github_activity_snapshots,public_page_refreshes;`);
@@ -630,4 +661,200 @@ test("in-flight HTML stays valid after a metadata-only change, but a new digest 
     })
   );
   expect(await claim(14)).toHaveLength(1);
+});
+test("an unchanged batch advances under lease without disturbing newer observations or ref repairs", async () => {
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const leaseToken = crypto.randomUUID();
+  const repositories = ["1", "2"].map((id) => ({
+    id,
+    fullName: `example/repo${id}`,
+    defaultBranch: "main",
+    ownerLogin: "example",
+    htmlUrl: null,
+    ownerAvatarUrl: null,
+    ownerId: null,
+    ownerType: null,
+    pushedAt: null,
+    visibility: null,
+  }));
+  const ref = {
+    kind: "head" as const,
+    refName: "refs/heads/main",
+    headSha: "a".repeat(40),
+  };
+  const pages = new Map(
+    repositories.map((repo) => [repo.id, { nextPage: null, refs: [ref] }])
+  );
+  const scanStartedAt = new Date("2026-01-03T00:00:00Z");
+  const input = {
+    account: TRACKED_GITHUB_ACCOUNTS[0],
+    leaseToken,
+    scanStartedAt,
+    repositories,
+    pages,
+  };
+  try {
+    await db.query(
+      "update github_account_checkpoints set head_ref_lease_token=$1",
+      [leaseToken]
+    );
+    await db.exec(`insert into github_repositories(id,full_name,default_branch,heads_last_reconciled_at)
+      values ('1','example/repo1','main','2026-01-01'),('2','example/repo2','main','2026-01-01');
+      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha,repair_attempts,last_observed_at)
+      values ('1','refs/heads/main',gen_random_uuid(),'${ref.headSha}',2,'2026-01-01'),
+             ('2','refs/heads/main',gen_random_uuid(),'${ref.headSha}',0,'2026-01-04T00:00:00Z')`);
+    for (const change of [
+      "update github_repository_refs set head_sha=repeat('b',40)",
+      "update github_repository_refs set projection_relevant=false",
+      "update github_repository_refs set active=false",
+      "update github_repositories set heads_last_reconciled_at=null",
+      "update github_repositories set full_name='other/name'",
+      "insert into github_repository_refs(repository_id,ref_name) values ('1','refs/heads/missing')",
+      `insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha,active)
+       values ('1','refs/heads/former','00000000-0000-0000-0000-000000000001','${ref.headSha}',false)`,
+    ]) {
+      await db.exec(change);
+      expect(await advanceUnchangedGitHubHeads(input)).toBe(false);
+      await db.exec(`delete from github_repository_refs where ref_name<>'refs/heads/main';
+        update github_repositories set full_name='example/repo'||id,heads_last_reconciled_at='2026-01-01';
+        update github_repository_refs set active=true,projection_relevant=true,head_sha='${ref.headSha}'`);
+    }
+    await assert.rejects(
+      advanceUnchangedGitHubHeads({
+        ...input,
+        leaseToken: crypto.randomUUID(),
+      }),
+      { name: "GitHubRefReconciliationLeaseLostError" }
+    );
+    expect(
+      (
+        await db.query(
+          "select head_ref_cursor_repository_id as cursor from github_account_checkpoints"
+        )
+      ).rows
+    ).toEqual([{ cursor: null }]);
+    expect(
+      (
+        await db.query(
+          "select count(*)::int as n from github_repository_refs where last_observed_at='2026-01-01'"
+        )
+      ).rows
+    ).toEqual([{ n: 1 }]);
+    expect(await advanceUnchangedGitHubHeads(input)).toBe(true);
+    expect(
+      (
+        await db.query(
+          "select head_ref_cursor_repository_id as cursor from github_account_checkpoints"
+        )
+      ).rows
+    ).toEqual([{ cursor: "2" }]);
+    expect(
+      (
+        await db.query(
+          "select repair_attempts as tries,last_observed_at as seen from github_repository_refs order by repository_id"
+        )
+      ).rows
+    ).toEqual([
+      { tries: 2, seen: scanStartedAt },
+      { tries: 0, seen: new Date("2026-01-04T00:00:00Z") },
+    ]);
+  } finally {
+    get.mockRestore();
+  }
+});
+test("inventory scopes projections to changed facts and the scanner commits a whole verified batch", async () => {
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const repositories = ["9", "10"].map((id) => ({
+    id,
+    fullName: `example/repo${id}`,
+    defaultBranch: "main",
+    ownerLogin: "example",
+    description: "initial",
+    topics: ["typescript"],
+    homepageUrl: null,
+    htmlUrl: null,
+    ownerAvatarUrl: null,
+    ownerId: null,
+    ownerType: null,
+    pushedAt: null,
+    visibility: "public" as const,
+  }));
+  const [account] = TRACKED_GITHUB_ACCOUNTS;
+  const inventory = spyOn(
+    github,
+    "collectAccessibleGitHubRepositories"
+  ).mockResolvedValue(repositories);
+  const pages = spyOn(github, "collectCompleteGitHubHeads").mockResolvedValue(
+    new Map(repositories.map((repo) => [repo.id, { nextPage: null, refs: [] }]))
+  );
+  const refresh = async (offset: number) =>
+    await loadGitHubRepositoryInventory({
+      account,
+      token: "token",
+      now: new Date(Date.now() - 10_000 + offset),
+      forceRefresh: true,
+    });
+  const queued = async () =>
+    (
+      await db.query(
+        "select id from github_repositories where projection_request_token is not null order by id::int"
+      )
+    ).rows;
+  const clear = async () =>
+    await db.exec(
+      "update github_repositories set projection_request_token=null;update github_public_feed_head set projection_request_token=null;"
+    );
+  try {
+    expect(await refresh(1)).toHaveLength(2);
+    expect(await queued()).toEqual([{ id: "9" }, { id: "10" }]);
+    await clear();
+    await refresh(2);
+    expect(await queued()).toEqual([]);
+    expect(await dispatched()).toBe(false);
+    repositories[0].description = "updated";
+    await refresh(3);
+    expect(await queued()).toEqual([{ id: "9" }]);
+    await clear();
+    await db.exec(
+      "insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,projection_relevant,active) values ('10','refs/heads/main',gen_random_uuid(),false,false)"
+    );
+    await refresh(4);
+    expect(await queued()).toEqual([{ id: "10" }]);
+    await clear();
+    await db.exec(
+      "update github_repositories set heads_last_reconciled_at=now()"
+    );
+    const scan = await reconcileGitHubRepositoryRefBatch({
+      account,
+      kind: "head",
+      token: "token",
+      deadlineAt: Date.now() + 15_000,
+      repositoryLimit: 8,
+    });
+    expect(scan).toEqual({
+      complete: true,
+      knownCommits: 0,
+      pages: 2,
+      pushes: 0,
+      refs: 0,
+      repositories: 2,
+    });
+    expect(pages).toHaveBeenCalledTimes(1);
+    expect(await queued()).toEqual([]);
+    expect(
+      (
+        await db.query(
+          "select head_ref_cursor_repository_id as cursor,head_ref_lease_token as lease,head_ref_last_succeeded_at is not null as done from github_account_checkpoints"
+        )
+      ).rows
+    ).toEqual([{ cursor: null, lease: null, done: true }]);
+  } finally {
+    get.mockRestore();
+    inventory.mockRestore();
+    pages.mockRestore();
+  }
 });

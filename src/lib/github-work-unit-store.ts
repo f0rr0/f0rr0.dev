@@ -53,6 +53,7 @@ import type {
 import {
   acquireGitHubWorkUnitProjectionLock,
   githubRepositoryHeadGenerationComplete,
+  repositoryProjectionFields,
   completeGitHubWorkUnitProjectionRequest,
   requestGitHubWorkUnitProjection,
 } from "@/lib/github-work-unit-projection-state";
@@ -759,15 +760,8 @@ const loadProjectionSnapshot = async (
       : inArray(column, [...repositoryIds]);
   const repositoryRows = await transaction
     .select({
-      defaultBranch: githubRepositories.defaultBranch,
-      description: githubRepositories.description,
-      factsVerifiedAt: githubRepositories.factsVerifiedAt,
-      fullName: githubRepositories.fullName,
+      ...repositoryProjectionFields,
       headGenerationComplete: githubRepositoryHeadGenerationComplete,
-      homepageUrl: githubRepositories.homepageUrl,
-      id: githubRepositories.id,
-      topics: githubRepositories.topics,
-      visibility: githubRepositories.visibility,
     })
     .from(githubRepositories)
     .where(scope(githubRepositories.id))

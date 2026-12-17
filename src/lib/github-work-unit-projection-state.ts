@@ -18,6 +18,18 @@ type DatabaseTransaction = Parameters<
   Parameters<Database["transaction"]>[0]
 >[0];
 
+// Both the daily inventory comparison and the projection use these facts.
+export const repositoryProjectionFields = {
+  defaultBranch: githubRepositories.defaultBranch,
+  description: githubRepositories.description,
+  factsVerifiedAt: githubRepositories.factsVerifiedAt,
+  fullName: githubRepositories.fullName,
+  homepageUrl: githubRepositories.homepageUrl,
+  id: githubRepositories.id,
+  topics: githubRepositories.topics,
+  visibility: githubRepositories.visibility,
+};
+
 const PROJECTION_LOCK = "github-work-unit-projection-v1";
 // Bump whenever durable evidence maps to different work-unit ownership.
 const PROJECTION_POLICY = "github-work-unit-projection-v5-daily-pr-snapshots";

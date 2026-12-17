@@ -21,6 +21,7 @@ import {
   trackedGitHubAccountFrom,
 } from "@/lib/github-commits-core";
 import type {
+  GitHubBranchLineageTip,
   GitHubCommit,
   GitHubEvent,
   GitHubIssue,
@@ -33,6 +34,7 @@ import type {
   TrackedGitHubAccount,
 } from "@/lib/github-commits-core";
 import { persistPullRequestSnapshotInTransaction } from "@/lib/github-pull-request-store";
+import type { GitHubRepositoryRefPage } from "@/lib/github-reconciliation";
 import {
   refRepairOnConflict,
   resetRefRepair,
@@ -739,6 +741,165 @@ const incomingCanonicalRefCondition = (canonicalRefName: string | null) =>
     ? sql`false`
     : sql`excluded.ref_name = ${canonicalRefName}`;
 
+const headLineageFields = {
+  active: githubRepositoryRefs.active,
+  branchLineageId: githubRepositoryRefs.branchLineageId,
+  headSha: githubRepositoryRefs.headSha,
+  refName: githubRepositoryRefs.refName,
+};
+type StoredHead = Pick<
+  typeof githubRepositoryRefs.$inferSelect,
+  keyof typeof headLineageFields
+>;
+
+const readHeadLineages = async (
+  transaction: DatabaseTransaction,
+  repositoryId: string
+) =>
+  await transaction
+    .select(headLineageFields)
+    .from(githubRepositoryRefs)
+    .where(
+      and(
+        eq(githubRepositoryRefs.repositoryId, repositoryId),
+        eq(githubRepositoryRefs.kind, "head")
+      )
+    );
+
+const planHeads = (
+  existing: readonly StoredHead[],
+  incoming: readonly GitHubBranchLineageTip[]
+) =>
+  planGitHubBranchLineages(
+    existing.flatMap((ref) =>
+      ref.branchLineageId === null
+        ? []
+        : [{ ...ref, branchLineageId: ref.branchLineageId }]
+    ),
+    incoming,
+    randomUUID
+  );
+
+const sameHeads = (
+  existing: readonly (StoredHead & { projectionRelevant: boolean })[],
+  incoming: readonly GitHubRepositoryRefSnapshot[],
+  defaultBranch: string | null
+) => {
+  const active = new Map(
+    existing.filter((ref) => ref.active).map((ref) => [ref.refName, ref])
+  );
+  if (active.size !== incoming.length) {
+    return false;
+  }
+  const canonical = canonicalHeadRefName(defaultBranch);
+  for (const ref of incoming) {
+    const current = active.get(ref.refName);
+    if (
+      !current ||
+      current.headSha !== ref.headSha ||
+      current.branchLineageId === null ||
+      (ref.refName === canonical && !current.projectionRelevant)
+    ) {
+      return false;
+    }
+  }
+  // An unchanged tip may still share a lineage with a renamed branch.
+  const planned = planHeads(existing, incoming);
+  return incoming.every(
+    (ref) =>
+      planned.get(ref.refName) === active.get(ref.refName)?.branchLineageId
+  );
+};
+
+// Head scans and webhooks both lock repositories before writing refs. An
+// exact match only needs the scan watermarks and the leased cursor. A single
+// mismatch leaves the entire batch for the ordinary per-page transaction.
+export const advanceUnchangedGitHubHeads = async (input: {
+  account: TrackedGitHubAccount;
+  leaseToken: string;
+  scanStartedAt: Date;
+  repositories: readonly GitHubRepositoryFacts[];
+  pages: ReadonlyMap<string, GitHubRepositoryRefPage | null>;
+}) => {
+  const last = input.repositories.at(-1);
+  if (
+    !last ||
+    !input.repositories.every(
+      (repo) => input.pages.get(repo.id)?.nextPage === null
+    )
+  ) {
+    return false;
+  }
+  const ids = input.repositories.map((repo) => repo.id);
+  return await getDatabase().transaction(async (transaction) => {
+    const repositories = await transaction
+      .select({
+        id: githubRepositories.id,
+        fullName: githubRepositories.fullName,
+        defaultBranch: githubRepositories.defaultBranch,
+        reconciledAt: githubRepositories.headsLastReconciledAt,
+      })
+      .from(githubRepositories)
+      .where(inArray(githubRepositories.id, ids))
+      .orderBy(githubRepositories.id)
+      .for("update");
+    const heads = and(
+      inArray(githubRepositoryRefs.repositoryId, ids),
+      eq(githubRepositoryRefs.kind, "head")
+    );
+    const refs = await transaction
+      .select({
+        repositoryId: githubRepositoryRefs.repositoryId,
+        ...headLineageFields,
+        projectionRelevant: githubRepositoryRefs.projectionRelevant,
+      })
+      .from(githubRepositoryRefs)
+      .where(heads);
+    const grouped = Map.groupBy(refs, (ref) => ref.repositoryId);
+    for (const repo of input.repositories) {
+      const current = repositories.find((row) => row.id === repo.id);
+      const page = input.pages.get(repo.id);
+      if (
+        !page ||
+        !current?.reconciledAt ||
+        current.fullName !== repo.fullName ||
+        current.defaultBranch !== repo.defaultBranch ||
+        !sameHeads(grouped.get(repo.id) ?? [], page.refs, repo.defaultBranch)
+      ) {
+        return false;
+      }
+    }
+    await transaction
+      .update(githubRepositoryRefs)
+      .set({ lastObservedAt: input.scanStartedAt })
+      .where(
+        and(
+          heads,
+          eq(githubRepositoryRefs.active, true),
+          lt(githubRepositoryRefs.lastObservedAt, input.scanStartedAt)
+        )
+      );
+    // A branch list confirms heads, not the cached inventory's visibility.
+    const observedAt = new Date();
+    await transaction
+      .update(githubRepositories)
+      .set({
+        headsLastReconciledAt: observedAt,
+        lastObservedAt: sql`greatest(${githubRepositories.lastObservedAt},${observedAt.toISOString()}::timestamptz)`,
+      })
+      .where(inArray(githubRepositories.id, ids));
+    await updateLeasedRefCheckpoint(transaction, {
+      account: input.account,
+      kind: "head",
+      leaseToken: input.leaseToken,
+      cursorRepositoryId: last.id,
+      nextPage: null,
+      scanStartedAt: null,
+    });
+    return true;
+  });
+};
+
 export const persistGitHubRepositoryRefPage = async (input: {
   account: TrackedGitHubAccount;
   complete: boolean;
@@ -769,32 +930,13 @@ export const persistGitHubRepositoryRefPage = async (input: {
       input.repository,
       input.observedAt
     );
-    const existingHeadLineages =
+    const plannedLineages =
       input.kind === "head"
-        ? await transaction
-            .select({
-              active: githubRepositoryRefs.active,
-              branchLineageId: githubRepositoryRefs.branchLineageId,
-              headSha: githubRepositoryRefs.headSha,
-              refName: githubRepositoryRefs.refName,
-            })
-            .from(githubRepositoryRefs)
-            .where(
-              and(
-                eq(githubRepositoryRefs.repositoryId, input.repository.id),
-                eq(githubRepositoryRefs.kind, "head")
-              )
-            )
-        : [];
-    const plannedLineages = planGitHubBranchLineages(
-      existingHeadLineages.flatMap((ref) =>
-        ref.branchLineageId === null
-          ? []
-          : [{ ...ref, branchLineageId: ref.branchLineageId }]
-      ),
-      input.kind === "head" ? input.refs : [],
-      randomUUID
-    );
+        ? planHeads(
+            await readHeadLineages(transaction, input.repository.id),
+            input.refs
+          )
+        : new Map<string, string>();
     const [repositoryState] = await transaction
       .select({
         lastReconciledAt: refKindRepositoryColumn(input.kind),
@@ -1368,28 +1510,9 @@ export const persistGitHubWebhookHeadSignal = async (
       if (headSha === null) {
         throw new Error("An active GitHub head signal has no head SHA.");
       }
-      const existingHeadLineages = await transaction
-        .select({
-          active: githubRepositoryRefs.active,
-          branchLineageId: githubRepositoryRefs.branchLineageId,
-          headSha: githubRepositoryRefs.headSha,
-          refName: githubRepositoryRefs.refName,
-        })
-        .from(githubRepositoryRefs)
-        .where(
-          and(
-            eq(githubRepositoryRefs.repositoryId, signal.repository.id),
-            eq(githubRepositoryRefs.kind, "head")
-          )
-        );
-      const branchLineageId = planGitHubBranchLineages(
-        existingHeadLineages.flatMap((ref) =>
-          ref.branchLineageId === null
-            ? []
-            : [{ ...ref, branchLineageId: ref.branchLineageId }]
-        ),
-        [{ headSha, refName: signal.refName }],
-        randomUUID
+      const branchLineageId = planHeads(
+        await readHeadLineages(transaction, signal.repository.id),
+        [{ headSha, refName: signal.refName }]
       ).get(signal.refName);
       if (branchLineageId === undefined) {
         throw new Error("A GitHub webhook head lineage was not planned.");
