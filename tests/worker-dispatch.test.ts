@@ -10,7 +10,10 @@ import { drizzle } from "drizzle-orm/pglite";
 import * as database from "../src/db/client";
 import { githubRepositoryRefs } from "../src/db/schema";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
-import { advanceUnchangedGitHubHeads } from "../src/lib/github-commits-store";
+import {
+  advanceUnchangedGitHubHeads,
+  persistGitHubRepositoryRefPage,
+} from "../src/lib/github-commits-store";
 import * as github from "../src/lib/github-reconciliation";
 import {
   checkpointGitHubRefRepair,
@@ -95,8 +98,16 @@ beforeAll(async () => {
       pr_discovery_state text default 'complete',
       pr_discovery_lease_until timestamptz
     );
-    create table github_push_observations(account text,state text,lease_until timestamptz);
-    create table github_pull_request_signals(like github_push_observations);
+    create table github_pull_request_signals(account text,state text,lease_until timestamptz);
+    create table github_push_observations(
+      like github_pull_request_signals,
+      id uuid default gen_random_uuid(),source text,source_id text,
+      repository_id text,repository_name_snapshot text,ref_name text,
+      after_sha text,before_sha text,completed_at timestamptz,
+      known_shas text[],expected_commit_count integer,observed_at timestamptz,
+      provider_created_at timestamptz,attempt_count integer,error_code text,
+      history_since_at timestamptz,history_until_at timestamptz,lease_token uuid
+    );
     create table github_pull_requests (
       account text,
       state text,
@@ -662,23 +673,103 @@ test("in-flight HTML stays valid after a metadata-only change, but a new digest 
   );
   expect(await claim(14)).toHaveLength(1);
 });
+
+const scanRepository = (id: string) => ({
+  id,
+  fullName: `example/repo${id}`,
+  defaultBranch: "main",
+  ownerLogin: "example",
+  description: "initial",
+  topics: ["typescript"],
+  homepageUrl: null,
+  htmlUrl: null,
+  ownerAvatarUrl: null,
+  ownerId: null,
+  ownerType: null,
+  pushedAt: null,
+  visibility: "public" as const,
+});
+
+test("a ref page records a push without replacing newer repository facts", async () => {
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const leaseToken = crypto.randomUUID();
+  const scan = {
+    account: TRACKED_GITHUB_ACCOUNTS[0],
+    complete: true,
+    kind: "head" as const,
+    leaseToken,
+    nextPage: null,
+    repository: scanRepository("1"),
+    scanStartedAt: new Date("2026-01-02T00:00:00Z"),
+    observedAt: new Date("2026-01-04T00:00:00Z"),
+    refs: ["next", "side"].map((name, i) => ({
+      refName: `refs/heads/${name}`,
+      headSha: (i ? "b" : "a").repeat(40),
+      kind: "head" as const,
+    })),
+  };
+  try {
+    await db.query(
+      "update github_account_checkpoints set head_ref_lease_token=$1",
+      [leaseToken]
+    );
+    // The branch response is still in flight when the default and visibility change.
+    await db.exec(`insert into github_repositories(id,full_name,default_branch,visibility,
+        heads_last_reconciled_at,facts_verified_at,last_observed_at)
+      values ('1','example/repo1','next','private','2026-01-01','2026-01-03T00:00Z','2026-01-03T00:00Z');
+      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha,projection_relevant)
+      values ('1','refs/heads/next',gen_random_uuid(),repeat('a',40),false)`);
+    await assert.rejects(
+      persistGitHubRepositoryRefPage({
+        ...scan,
+        repository: { id: "1", fullName: "example/old-name" },
+      }),
+      /repository changed during the reference scan/u
+    );
+    expect(await persistGitHubRepositoryRefPage(scan)).toEqual({
+      knownCommits: 0,
+      pushes: 1,
+      refs: 2,
+    });
+    const verified = new Date("2026-01-03T00:00:00Z");
+    expect(
+      (
+        await db.query(
+          "select visibility,default_branch,facts_verified_at,last_observed_at from github_repositories"
+        )
+      ).rows
+    ).toEqual([
+      {
+        visibility: "private",
+        default_branch: "next",
+        facts_verified_at: verified,
+        last_observed_at: verified,
+      },
+    ]);
+    expect(
+      (
+        await db.query(
+          "select count(*)::int as n from github_repository_refs where active and projection_relevant"
+        )
+      ).rows
+    ).toEqual([{ n: 2 }]);
+    expect(
+      (await db.query("select source,ref_name from github_push_observations"))
+        .rows
+    ).toEqual([{ source: "refs", ref_name: "refs/heads/side" }]);
+  } finally {
+    get.mockRestore();
+  }
+});
+
 test("an unchanged batch advances under lease without disturbing newer observations or ref repairs", async () => {
   const get = spyOn(database, "getDatabase").mockReturnValue(
     drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
   );
   const leaseToken = crypto.randomUUID();
-  const repositories = ["1", "2"].map((id) => ({
-    id,
-    fullName: `example/repo${id}`,
-    defaultBranch: "main",
-    ownerLogin: "example",
-    htmlUrl: null,
-    ownerAvatarUrl: null,
-    ownerId: null,
-    ownerType: null,
-    pushedAt: null,
-    visibility: null,
-  }));
+  const repositories = ["1", "2"].map(scanRepository);
   const ref = {
     kind: "head" as const,
     refName: "refs/heads/main",
@@ -746,6 +837,13 @@ test("an unchanged batch advances under lease without disturbing newer observati
     expect(
       (
         await db.query(
+          "select id from github_repositories where last_observed_at is not null or facts_verified_at is not null"
+        )
+      ).rows
+    ).toEqual([]);
+    expect(
+      (
+        await db.query(
           "select head_ref_cursor_repository_id as cursor from github_account_checkpoints"
         )
       ).rows
@@ -768,21 +866,7 @@ test("inventory scopes projections to changed facts and the scanner commits a wh
   const get = spyOn(database, "getDatabase").mockReturnValue(
     drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
   );
-  const repositories = ["9", "10"].map((id) => ({
-    id,
-    fullName: `example/repo${id}`,
-    defaultBranch: "main",
-    ownerLogin: "example",
-    description: "initial",
-    topics: ["typescript"],
-    homepageUrl: null,
-    htmlUrl: null,
-    ownerAvatarUrl: null,
-    ownerId: null,
-    ownerType: null,
-    pushedAt: null,
-    visibility: "public" as const,
-  }));
+  const repositories = ["9", "10"].map(scanRepository);
   const [account] = TRACKED_GITHUB_ACCOUNTS;
   const inventory = spyOn(
     github,
