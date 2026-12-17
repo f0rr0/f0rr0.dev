@@ -293,6 +293,13 @@ Supabase Cron checks these schedules.
 | `/api/cron/public-pages`   | every minute, only for due pages      | 30-second request with a one-minute lease                            |
 | `/api/cron/github-refs`    | every 15 minutes, offset by 4 minutes | 15-second request; eight ref pages/repositories per account          |
 
+The head scanner requests up to eight repositories together. Only complete,
+identity-checked branch lists qualify. Partial results and saved page cursors
+use REST pagination. When every branch, tip, lineage and canonical branch
+matches under lock, one transaction advances observation times and the leased
+cursor. Changes go through normal per-page reconciliation. The daily inventory
+requests projection only for changed repository facts and newly relevant heads.
+
 The Events job skips a slot when all accounts are paused or deferred. The
 factual worker runs at minute 02 UTC each hour for recovery. Other slots
 require due work, a pending projection or a policy change. The scheduler

@@ -1,4 +1,8 @@
 import {
+  githubGraphQlPayloadFrom,
+  GitHubGraphQlResponseError,
+} from "@/lib/github-activity-processor";
+import {
   fetchGitHub,
   GitHubResponseError,
   githubApiUrl,
@@ -7,6 +11,7 @@ import {
 import {
   commitShaFrom,
   repositoryInventoryFactsFrom,
+  repositoryIdFrom,
 } from "@/lib/github-commits-core";
 import type {
   GitHubRepositoryFacts,
@@ -256,4 +261,114 @@ export const collectGitHubRepositoryRefPage = async (
       compareStrings(left.refName, right.refName)
     ),
   };
+};
+
+// REST page numbers are durable checkpoints. GraphQL can replace a full
+// single-page scan only when identity, completeness and every tip agree.
+const completeHeadPage = (
+  value: unknown,
+  repository: GitHubRepositoryFacts
+) => {
+  if (
+    !isObject(value) ||
+    String(value.databaseId) !== repository.id ||
+    value.nameWithOwner !== repository.fullName ||
+    !isObject(value.refs)
+  ) {
+    return null;
+  }
+  const { nodes, totalCount, pageInfo } = value.refs;
+  if (
+    !Array.isArray(nodes) ||
+    totalCount !== nodes.length ||
+    nodes.length > GITHUB_PAGE_SIZE ||
+    !isObject(pageInfo) ||
+    pageInfo.hasNextPage !== false
+  ) {
+    return null;
+  }
+  const refs = nodes.map((node: unknown) =>
+    refFromListValue(
+      isObject(node) && isObject(node.target)
+        ? { name: node.name, commit: { sha: node.target.oid } }
+        : null,
+      "head"
+    )
+  );
+  if (new Set(refs.map((ref) => ref.refName)).size !== refs.length) {
+    return null;
+  }
+  return {
+    nextPage: null,
+    refs: refs.toSorted((a, b) => compareStrings(a.refName, b.refName)),
+  };
+};
+
+export const collectCompleteGitHubHeads = async (
+  repositories: readonly GitHubRepositoryFacts[],
+  token: string,
+  deadlineAt: number
+) => {
+  const pages = new Map<string, GitHubRepositoryRefPage | null>();
+  if (repositories.length < 2 || deadlineAt <= Date.now()) {
+    return pages;
+  }
+  const variables: Record<string, string> = {};
+  const declarations = repositories.map(({ fullName }, i) => {
+    const [owner, name] = fullName.split("/");
+    variables[`owner${i}`] = owner;
+    variables[`name${i}`] = name;
+    return `$owner${i}:String!, $name${i}:String!`;
+  });
+  const fields = repositories.map(
+    (_, i) =>
+      `r${i}:repository(owner:$owner${i},name:$name${i}) {
+      databaseId nameWithOwner
+      refs(refPrefix:"refs/heads/",first:${GITHUB_PAGE_SIZE}) {
+        totalCount pageInfo { hasNextPage }
+        nodes { name target { ... on Commit { oid } } }
+      }
+    }`
+  );
+  try {
+    const response = await fetchGitHub(githubApiUrl("/graphql"), {
+      token,
+      deadlineAt,
+      method: "POST",
+      body: JSON.stringify({
+        query: `query(${declarations.join(",")}) { ${fields.join("\n")} }`,
+        variables,
+      }),
+    });
+    const body = await githubGraphQlPayloadFrom(response);
+    if (!isObject(body.data)) {
+      return pages;
+    }
+    for (const [i, repository] of repositories.entries()) {
+      const result = body.data[`r${i}`];
+      const id = isObject(result) ? repositoryIdFrom(result.databaseId) : null;
+      // A name can be reused by an unrelated repository. Treat this like
+      // REST's missing repository and wait for a new inventory.
+      if (id !== null && id !== repository.id) {
+        pages.set(repository.id, null);
+        continue;
+      }
+      const page = completeHeadPage(result, repository);
+      if (page) {
+        pages.set(repository.id, page);
+      }
+    }
+  } catch (error) {
+    // Respect provider backoff. A timeout, malformed data or lack of
+    // GraphQL access leaves the existing REST scan available.
+    if (
+      (error instanceof GitHubResponseError && error.retryable) ||
+      (error instanceof GitHubGraphQlResponseError &&
+        error.kind === "rate_limited")
+    ) {
+      throw error;
+    }
+    pages.clear();
+  }
+  return pages;
 };

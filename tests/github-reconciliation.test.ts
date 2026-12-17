@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import type { GitHubRepositoryInventoryFacts } from "../src/lib/github-commits-core.ts";
 import {
   collectAccessibleGitHubRepositories,
+  collectCompleteGitHubHeads,
   collectGitHubRepositoryRefPage,
 } from "../src/lib/github-reconciliation.ts";
 import { mockFetch } from "./helpers.ts";
@@ -222,4 +223,91 @@ describe("GitHub repository reconciliation", () => {
       "/repos/example-org/example-repo/branches:2",
     ]);
   });
+});
+test("a single query accepts only complete branch lists for the expected repositories", async () => {
+  const sha = "a".repeat(40);
+  const a = { name: "main", target: { oid: sha } };
+  const complete = {
+    nodes: [a],
+    totalCount: 1,
+    pageInfo: { hasNextPage: false },
+  };
+  const repositories = Array.from({ length: 7 }, (_, i) => ({
+    ...repositoryFacts,
+    fullName: `example/repo${i}`,
+    id: String(i + 1),
+  }));
+  const result = (i: number, refs: unknown) => ({
+    nameWithOwner: repositories[i].fullName,
+    databaseId: i + 1,
+    refs,
+  });
+  const data = {
+    r0: result(0, complete),
+    r1: result(1, { ...complete, pageInfo: { hasNextPage: true } }),
+    r2: result(2, { ...complete, totalCount: 2 }),
+    r3: { ...result(3, complete), databaseId: 999 },
+    r4: result(4, { ...complete, nodes: [a, a], totalCount: 2 }),
+    r5: result(5, { ...complete, nodes: [], totalCount: 0 }),
+    r6: null,
+  };
+  let calls = 0;
+  globalThis.fetch = mockFetch(async (url, options) => {
+    calls++;
+    expect(url instanceof URL ? url.href : url).toBe(
+      "https://api.github.com/graphql"
+    );
+    const { variables, query } = JSON.parse(
+      typeof options?.body === "string" ? options.body : ""
+    );
+    expect(variables.name0).toBe("repo0");
+    expect(query).not.toContain("example");
+    return Response.json({ data });
+  });
+  const pages = await collectCompleteGitHubHeads(
+    repositories,
+    "token",
+    Date.now() + 5000
+  );
+  expect(calls).toBe(1);
+  expect([...pages.keys()]).toEqual(["1", "4", "6"]);
+  expect(pages.get("4")).toBeNull();
+  expect(pages.get("1")?.refs).toEqual([
+    { headSha: sha, kind: "head", refName: "refs/heads/main" },
+  ]);
+  expect(pages.get("6")?.refs).toEqual([]);
+  for (const body of [
+    { data, errors: [{ message: "partial" }] },
+    {
+      data: {
+        r0: result(0, { ...complete, nodes: [{ name: "main", target: null }] }),
+      },
+    },
+  ]) {
+    globalThis.fetch = mockFetch(async () => Response.json(body));
+    expect(
+      (
+        await collectCompleteGitHubHeads(
+          repositories,
+          "token",
+          Date.now() + 5000
+        )
+      ).size
+    ).toBe(0);
+  }
+  globalThis.fetch = mockFetch(async () =>
+    Response.json({
+      data,
+      errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+    })
+  );
+  await assert.rejects(
+    collectCompleteGitHubHeads(repositories, "token", Date.now() + 5000),
+    /rate limited/u
+  );
+  globalThis.fetch = mockFetch(async () => new Response(null, { status: 429 }));
+  await assert.rejects(
+    collectCompleteGitHubHeads(repositories, "token", Date.now() + 5000),
+    /HTTP 429/u
+  );
 });

@@ -239,6 +239,13 @@
       "when": 1797414702155,
       "tag": "0033_advance_ref_memberships",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797479563740,
+      "tag": "0034_codex_content_revisions",
+      "breakpoints": true
     }
   ]
 }

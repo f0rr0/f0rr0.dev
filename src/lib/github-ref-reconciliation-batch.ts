@@ -5,13 +5,20 @@ import type {
 } from "@/lib/github-commits-core";
 import {
   acquireGitHubRefReconciliationLease,
+  advanceUnchangedGitHubHeads,
   finishGitHubRefReconciliationLease,
   persistGitHubRepositoryRefPage,
   releaseGitHubRefReconciliationLease,
   skipGitHubRefRepository,
 } from "@/lib/github-commits-store";
-import type { GitHubRepositoryRefKind } from "@/lib/github-commits-store";
-import { collectGitHubRepositoryRefPage } from "@/lib/github-reconciliation";
+import type {
+  GitHubRepositoryRefKind,
+  GitHubRefReconciliationLease,
+} from "@/lib/github-commits-store";
+import {
+  collectCompleteGitHubHeads,
+  collectGitHubRepositoryRefPage,
+} from "@/lib/github-reconciliation";
 import { loadGitHubRepositoryInventory } from "@/lib/github-repository-inventory";
 
 const LEASE_PADDING_MS = 30_000;
@@ -97,6 +104,176 @@ const remainingBatchDurationMs = (input: GitHubRefReconciliationBatchInput) => {
   return remaining;
 };
 
+const prefetchHeads = async (
+  input: GitHubRefReconciliationBatchInput,
+  ordered: readonly GitHubRepositoryFacts[],
+  lease: GitHubRefReconciliationLease
+) => {
+  const startedAt = new Date();
+  const repositories =
+    input.kind === "head" && lease.nextPage === null
+      ? ordered
+          .filter(
+            (repo) =>
+              lease.cursorRepositoryId === null ||
+              BigInt(repo.id) > BigInt(lease.cursorRepositoryId)
+          )
+          .slice(0, input.repositoryLimit)
+      : [];
+  // Leave time for the first REST page even if the optional query stalls.
+  const deadlineAt = input.deadlineAt - MINIMUM_REQUEST_BUDGET_MS - 1000;
+  const pages = await collectCompleteGitHubHeads(
+    repositories,
+    input.token,
+    deadlineAt
+  );
+  const advanced =
+    pages.size > 0 &&
+    (await advanceUnchangedGitHubHeads({
+      account: input.account,
+      leaseToken: lease.leaseToken,
+      scanStartedAt: startedAt,
+      repositories,
+      pages,
+    }));
+  return { startedAt, pages, advanced, cursor: repositories.at(-1)?.id };
+};
+
+const readPage = async (
+  input: GitHubRefReconciliationBatchInput,
+  repository: GitHubRepositoryFacts,
+  batch: Awaited<ReturnType<typeof prefetchHeads>>,
+  page: number,
+  scanStartedAt: Date | null
+) => {
+  const prefetched = page === 1 ? batch.pages.get(repository.id) : undefined;
+  if (prefetched !== undefined) {
+    return { collected: prefetched, pageScanStartedAt: batch.startedAt };
+  }
+  const pageScanStartedAt = scanStartedAt ?? new Date();
+  const collected = await collectGitHubRepositoryRefPage(
+    repository,
+    input.kind,
+    input.token,
+    {
+      deadlineAt: input.deadlineAt,
+      page,
+    }
+  );
+  return { collected, pageScanStartedAt };
+};
+
+const reconcilePages = async (
+  input: GitHubRefReconciliationBatchInput,
+  orderedRepositories: readonly GitHubRepositoryFacts[],
+  lease: GitHubRefReconciliationLease
+) => {
+  const result = emptyResult();
+  const { leaseToken } = lease;
+  const { deadlineAt } = input;
+  const batch = await prefetchHeads(input, orderedRepositories, lease);
+  if (batch.advanced && batch.cursor !== undefined) {
+    return {
+      ...result,
+      pages: batch.pages.size,
+      repositories: batch.pages.size,
+      refs: [...batch.pages.values()].reduce(
+        (count, page) => count + (page?.refs.length ?? 0),
+        0
+      ),
+      complete: githubRefCycleIsComplete(
+        orderedRepositories,
+        batch.cursor,
+        null
+      ),
+    };
+  }
+  const repositoriesById = new Map(
+    orderedRepositories.map((repository) => [repository.id, repository])
+  );
+  let { cursorRepositoryId, nextPage, scanStartedAt } = lease;
+  const visitedRepositories = new Set<string>();
+  while (
+    result.pages < input.repositoryLimit &&
+    visitedRepositories.size < input.repositoryLimit &&
+    Date.now() + MINIMUM_REQUEST_BUDGET_MS < deadlineAt
+  ) {
+    const repository =
+      nextPage === null
+        ? nextGitHubRefRepository(orderedRepositories, cursorRepositoryId)
+        : (repositoriesById.get(cursorRepositoryId ?? "") ?? null);
+    if (repository === null) {
+      if (nextPage !== null && cursorRepositoryId !== null) {
+        await skipGitHubRefRepository({
+          account: input.account,
+          kind: input.kind,
+          leaseToken,
+          repositoryId: cursorRepositoryId,
+        });
+        nextPage = null;
+        scanStartedAt = null;
+        continue;
+      }
+      result.complete = true;
+      break;
+    }
+    visitedRepositories.add(repository.id);
+
+    const { collected, pageScanStartedAt } = await readPage(
+      input,
+      repository,
+      batch,
+      nextPage ?? 1,
+      scanStartedAt
+    );
+    result.pages += 1;
+
+    if (collected === null) {
+      await skipGitHubRefRepository({
+        account: input.account,
+        kind: input.kind,
+        leaseToken,
+        repositoryId: repository.id,
+      });
+      cursorRepositoryId = repository.id;
+      nextPage = null;
+      scanStartedAt = null;
+      continue;
+    }
+
+    const { nextPage: collectedNextPage, refs } = collected;
+    const complete = collectedNextPage === null;
+    const persisted = await persistGitHubRepositoryRefPage({
+      account: input.account,
+      complete,
+      kind: input.kind,
+      leaseToken,
+      nextPage: collectedNextPage,
+      observedAt: new Date(),
+      refs,
+      repository,
+      scanStartedAt: pageScanStartedAt,
+    });
+    result.knownCommits += persisted.knownCommits;
+    result.pushes += persisted.pushes;
+    result.refs += persisted.refs;
+    if (complete) {
+      result.repositories += 1;
+    }
+    cursorRepositoryId = repository.id;
+    nextPage = collectedNextPage;
+    scanStartedAt = complete ? null : pageScanStartedAt;
+  }
+
+  if (
+    !result.complete &&
+    githubRefCycleIsComplete(orderedRepositories, cursorRepositoryId, nextPage)
+  ) {
+    result.complete = true;
+  }
+  return result;
+};
+
 /**
  * Reconciles at most `repositoryLimit` API pages and distinct repositories.
  * A large repository therefore resumes on its persisted next page instead of
@@ -120,110 +297,16 @@ export const reconcileGitHubRepositoryRefBatch = async (
     kind: input.kind,
     leaseDurationMs: remainingDurationMs + LEASE_PADDING_MS,
   });
-  const result = emptyResult();
   if (lease === null) {
-    return result;
+    return emptyResult();
   }
-  const {
-    cursorRepositoryId: leasedCursorRepositoryId,
-    leaseToken,
-    nextPage: leasedNextPage,
-    scanStartedAt: leasedScanStartedAt,
-  } = lease;
-
+  const { leaseToken } = lease;
   try {
-    const orderedRepositories = sortGitHubRefRepositories(repositories);
-    const repositoriesById = new Map(
-      orderedRepositories.map((repository) => [repository.id, repository])
+    const result = await reconcilePages(
+      input,
+      sortGitHubRefRepositories(repositories),
+      lease
     );
-    let cursorRepositoryId = leasedCursorRepositoryId;
-    let nextPage = leasedNextPage;
-    let scanStartedAt = leasedScanStartedAt;
-    const visitedRepositories = new Set<string>();
-
-    while (
-      result.pages < input.repositoryLimit &&
-      visitedRepositories.size < input.repositoryLimit &&
-      Date.now() + MINIMUM_REQUEST_BUDGET_MS < deadlineAt
-    ) {
-      const repository =
-        nextPage === null
-          ? nextGitHubRefRepository(orderedRepositories, cursorRepositoryId)
-          : (repositoriesById.get(cursorRepositoryId ?? "") ?? null);
-      if (repository === null) {
-        if (nextPage !== null && cursorRepositoryId !== null) {
-          await skipGitHubRefRepository({
-            account: input.account,
-            kind: input.kind,
-            leaseToken,
-            repositoryId: cursorRepositoryId,
-          });
-          nextPage = null;
-          scanStartedAt = null;
-          continue;
-        }
-        result.complete = true;
-        break;
-      }
-      visitedRepositories.add(repository.id);
-
-      const page = nextPage ?? 1;
-      const pageScanStartedAt = scanStartedAt ?? new Date();
-      const collected = await collectGitHubRepositoryRefPage(
-        repository,
-        input.kind,
-        input.token,
-        { deadlineAt, page }
-      );
-      result.pages += 1;
-
-      if (collected === null) {
-        await skipGitHubRefRepository({
-          account: input.account,
-          kind: input.kind,
-          leaseToken,
-          repositoryId: repository.id,
-        });
-        cursorRepositoryId = repository.id;
-        nextPage = null;
-        scanStartedAt = null;
-        continue;
-      }
-
-      const { nextPage: collectedNextPage, refs } = collected;
-      const complete = collectedNextPage === null;
-      const persisted = await persistGitHubRepositoryRefPage({
-        account: input.account,
-        complete,
-        kind: input.kind,
-        leaseToken,
-        nextPage: collectedNextPage,
-        observedAt: new Date(),
-        refs,
-        repository,
-        scanStartedAt: pageScanStartedAt,
-      });
-      result.knownCommits += persisted.knownCommits;
-      result.pushes += persisted.pushes;
-      result.refs += persisted.refs;
-      if (complete) {
-        result.repositories += 1;
-      }
-      cursorRepositoryId = repository.id;
-      nextPage = collectedNextPage;
-      scanStartedAt = complete ? null : pageScanStartedAt;
-    }
-
-    if (
-      !result.complete &&
-      githubRefCycleIsComplete(
-        orderedRepositories,
-        cursorRepositoryId,
-        nextPage
-      )
-    ) {
-      result.complete = true;
-    }
     await finishGitHubRefReconciliationLease({
       account: input.account,
       complete: result.complete,

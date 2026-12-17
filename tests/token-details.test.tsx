@@ -11,6 +11,7 @@ import {
   buildTokenDetails,
   fetchAnalytics,
   mergeAnalyticsSnapshots,
+  rankedPluginNames,
 } from "../src/lib/codex/analytics";
 import type { AnalyticsSnapshot } from "../src/lib/codex/analytics";
 import {
@@ -256,6 +257,15 @@ test("ranked tools carry dynamic logos without exposing excluded tool metadata",
     ...account.pluginLogos?.["public-tool"],
   });
   expect(JSON.stringify(details)).not.toContain("private.svg");
+  const preferences = { ...tokenPreferences, excludedTools: ["private-tool"] };
+  expect(rankedPluginNames(account, now, preferences)).toEqual(
+    [7, 30, preferences.historyDays].flatMap(
+      (days) =>
+        buildTokenDetails([account], days, now, preferences)
+          .plugins?.rows.slice(0, preferences.rankingLimit)
+          .map((row) => row.name) ?? []
+    )
+  );
 });
 
 test("empty sections disappear while reported zero usage remains visible", () => {

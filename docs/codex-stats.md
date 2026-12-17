@@ -43,6 +43,9 @@ using `Authorization: Bearer <CRON_SECRET>`. Check the job in Supabase Cron and
 `codex_accounts.snapshot_at` after it runs. Changes to the displayed totals or chart queue Home
 for the next five-minute refresh. Changes to the detail views queue Tokens
 on the same schedule. A backfill that only changes history leaves Home alone.
+A successful poll still records the latest source timestamps. Timestamp-only
+changes to daily analytics preserve the public revision. A value correction,
+account change, backfill or new UTC day still triggers a publication check.
 The cache combines closed history once per account, UTC day and history revision.
 The two most recent days are read alongside the current accounts on a cache miss.
 Timed regeneration remains available hourly for recovery. Pages already open

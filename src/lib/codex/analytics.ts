@@ -451,6 +451,72 @@ const delegationGroups = (
     : accountIndices.map((index) => [index]);
 };
 
+const collectTools = (
+  accounts: readonly (AnalyticsSnapshot | undefined)[],
+  key: "plugins" | "skills",
+  inRange: (date: string) => boolean,
+  preferences: TokenPreferences
+) => {
+  const labels = new Map<string, string>();
+  const values = new Map<string, number>();
+  for (const account of accounts) {
+    if (key === "plugins") {
+      for (const row of account?.plugins?.response.data ?? []) {
+        if (inRange(row.date)) {
+          for (const tool of row.plugin_usage_overviews) {
+            if (!preferences.excludedTools.includes(tool.plugin_name)) {
+              add(values, tool.plugin_name, tool.invocation_counts);
+              if (typeof tool.display_name === "string") {
+                labels.set(tool.plugin_name, tool.display_name);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (const row of account?.skills?.response.data ?? []) {
+        if (inRange(row.date)) {
+          for (const tool of row.skill_usage_overviews) {
+            if (!preferences.excludedTools.includes(tool.skill_name)) {
+              add(values, tool.skill_name, tool.invocation_counts);
+              if (typeof tool.display_name === "string") {
+                labels.set(tool.skill_name, tool.display_name);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return { labels, values };
+};
+
+// The sync only needs names for logo lookup. Share the ranking rules with
+// the dashboard without building model, token, skill and delegation charts.
+export const rankedPluginNames = (
+  analytics: AnalyticsSnapshot,
+  now: Date,
+  preferences = tokenPreferences
+) => {
+  if (!preferences.sections.tools) {
+    return [];
+  }
+  const end = now.toISOString().slice(0, 10);
+  return [7, 30, preferences.historyDays].flatMap((days) => {
+    const start = utcOffset(end, 1 - days);
+    const { values } = collectTools(
+      [analytics],
+      "plugins",
+      (date) => date >= start && date <= end,
+      preferences
+    );
+    return ranked(values)
+      .filter((row) => row.value > 0)
+      .slice(0, preferences.rankingLimit)
+      .map((row) => row.label);
+  });
+};
+
 export function buildTokenDetails(
   accounts: readonly (AnalyticsSnapshot | undefined)[],
   days: number,
@@ -499,37 +565,12 @@ export function buildTokenDetails(
   );
   const { sums, tokenRows, models } = summarizeActivity(activity);
   const tools = (key: "plugins" | "skills") => {
-    const labels = new Map<string, string>();
-    const values = new Map<string, number>();
-    for (const account of accounts) {
-      if (key === "plugins") {
-        for (const row of account?.plugins?.response.data ?? []) {
-          if (inRange(row.date)) {
-            for (const tool of row.plugin_usage_overviews) {
-              if (!preferences.excludedTools.includes(tool.plugin_name)) {
-                add(values, tool.plugin_name, tool.invocation_counts);
-                if (typeof tool.display_name === "string") {
-                  labels.set(tool.plugin_name, tool.display_name);
-                }
-              }
-            }
-          }
-        }
-      } else {
-        for (const row of account?.skills?.response.data ?? []) {
-          if (inRange(row.date)) {
-            for (const tool of row.skill_usage_overviews) {
-              if (!preferences.excludedTools.includes(tool.skill_name)) {
-                add(values, tool.skill_name, tool.invocation_counts);
-                if (typeof tool.display_name === "string") {
-                  labels.set(tool.skill_name, tool.display_name);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    const { labels, values } = collectTools(
+      accounts,
+      key,
+      inRange,
+      preferences
+    );
     return {
       total: [...values.values()].reduce((sum, value) => sum + value, 0),
       distinct: [...values].filter(
