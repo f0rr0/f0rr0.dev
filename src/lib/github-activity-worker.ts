@@ -9,7 +9,8 @@ import {
   fetchGitHubPullRequestMembership,
   fetchGitHubPullRequestDiff,
   fetchGitHubPullRequestSnapshot,
-  fetchGitHubPushObservationSource,
+  fetchGitHubPushHistorySlice,
+  isResumablePush,
   GitHubGraphQlResponseError,
 } from "@/lib/github-activity-processor";
 import {
@@ -23,6 +24,7 @@ import {
   claimGitHubCommitsForPullRequestDiscovery,
   claimGitHubPullRequestSignals,
   claimGitHubPushObservations,
+  checkpointGitHubPushHistory,
   completeGitHubCommitEnrichment,
   completeGitHubPullRequestDiscovery,
   completeGitHubPullRequestReconciliation,
@@ -109,12 +111,12 @@ const emptyStageResult = (): StageResult => ({
 export interface GitHubActivityWorkerResult {
   commits: StageResult;
   deadlineReached: boolean;
-  observations: StageResult;
+  observations: HistoryStageResult;
   projection: GitHubWorkUnitProjectionRefreshResult | null;
   pullRequests: StageResult;
   pullRequestDiscovery: StageResult;
   pullRequestSignals: StageResult;
-  refs: RefStageResult;
+  refs: HistoryStageResult;
 }
 
 export interface GitHubActivityWorkerOptions {
@@ -137,14 +139,14 @@ const retryAtFrom = (error: unknown) =>
     ? error.retryAt
     : null;
 
-interface RefStageResult extends StageResult {
+interface HistoryStageResult extends StageResult {
   checkpointed: number;
 }
 
 const processRefRepairs = async (
   context: WorkerContext,
   limit: number,
-  result: RefStageResult
+  result: HistoryStageResult
 ) => {
   if (context.deadlineReached()) {
     return;
@@ -174,7 +176,7 @@ const processRefRepairs = async (
         githubCurrentRefMembershipReferenceFrom(repair),
         {
           deadlineAt: context.deadlineAt,
-          yieldAt: context.deadlineAt - REF_HISTORY_RESERVE_MS,
+          yieldAt: context.historyYieldAt,
         }
       );
       if ("progress" in source) {
@@ -241,6 +243,7 @@ interface WorkerContext {
   hasCredentials: boolean;
   activeAccounts: readonly TrackedGitHubAccount[];
   deadlineAt: number;
+  historyYieldAt: number;
   deadlineReached: () => boolean;
   scope?: GitHubActivityWorkerScope;
 }
@@ -248,7 +251,8 @@ interface WorkerContext {
 const processObservations = async (
   context: WorkerContext,
   limit: number,
-  result: StageResult
+  result: HistoryStageResult,
+  includeRefs: boolean
 ) => {
   if (context.deadlineReached()) {
     return;
@@ -257,22 +261,43 @@ const processObservations = async (
     limit,
     context.activeAccounts,
     new Date(),
-    context.scope
+    context.scope,
+    includeRefs
   );
   result.claimed = claimed.length;
   for (const observation of claimed) {
-    if (context.deadlineReached()) {
+    if (
+      context.deadlineReached() ||
+      (isResumablePush(observation) && Date.now() >= context.historyYieldAt)
+    ) {
       await releaseGitHubPushObservation(observation);
       result.deferred += 1;
       continue;
     }
     try {
-      const source = await fetchGitHubPushObservationSource(observation, {
+      const source = await fetchGitHubPushHistorySlice(observation, {
         deadlineAt: context.deadlineAt,
+        yieldAt: context.historyYieldAt,
       });
-      await completeGitHubPushObservation(observation, source);
-      result.completed += 1;
+      if ("progress" in source) {
+        if (await checkpointGitHubPushHistory(observation, source.progress)) {
+          result.checkpointed += 1;
+        } else {
+          result.deferred += 1;
+        }
+      } else {
+        const completion = await completeGitHubPushObservation(
+          observation,
+          source
+        );
+        if (completion.stale) {
+          result.deferred += 1;
+        } else {
+          result.completed += 1;
+        }
+      }
     } catch (error) {
+      result.failed += 1;
       const code = githubActivityErrorCode(error);
       if (githubActivityFailureIsTerminal(error, observation.attemptCount)) {
         await markGitHubPushObservationUnavailable(observation, code);
@@ -283,7 +308,6 @@ const processObservations = async (
       }
     }
   }
-  result.failed = result.deferred + result.unavailable;
 };
 
 const processCommits = async (
@@ -625,14 +649,19 @@ const processDueQueues = async (
     options.pullRequestSignalLimit
   );
   const refLimit = boundedWorkerLimit(options.refLimit, 1);
-  const observations = emptyStageResult();
+  const observations = { ...emptyStageResult(), checkpointed: 0 };
   const commits = emptyStageResult();
   const pullRequests = emptyStageResult();
   const pullRequestDiscovery = emptyStageResult();
   const pullRequestSignals = emptyStageResult();
   const refs = { ...emptyStageResult(), checkpointed: 0 };
   if (context.hasCredentials && due.observations) {
-    await processObservations(context, observationLimit, observations);
+    await processObservations(
+      context,
+      observationLimit,
+      observations,
+      options.includeRefs !== false && due.refs
+    );
   }
   if (context.hasCredentials && due.signals) {
     await processPullRequestSignals(
@@ -713,6 +742,10 @@ export const runGitHubActivityWorker = async (
     hasCredentials: tokensForGitHubAccount().length > 0,
     activeAccounts,
     deadlineAt: startedAt + processingDurationMs,
+    historyYieldAt:
+      startedAt +
+      processingDurationMs -
+      Math.min(REF_HISTORY_RESERVE_MS, Math.floor(processingDurationMs / 4)),
     deadlineReached,
     scope,
   };

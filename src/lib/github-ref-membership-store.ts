@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { getDatabase } from "@/db/client";
 import {
   githubAccountCheckpoints,
   githubCommits,
+  githubPushObservations,
   githubRefGenerations,
   githubRefMemberships,
   githubRepositories,
@@ -27,6 +28,7 @@ import { requestGitHubProjectionAfterRefRepair } from "@/lib/github-work-unit-pr
 import {
   availableLease,
   eligibleRefRepair,
+  unexpandedRefPush,
 } from "@/lib/github-worker-eligibility";
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
@@ -574,6 +576,38 @@ export const completeGitHubRefRepair = async (
       .update(githubRepositoryRefs)
       .set(resetRefRepair)
       .where(repairIdentity(repair));
+    if (source.extendsHeadSha === undefined) {
+      // The completed source contains all reachable IDs, including untracked
+      // authors. Membership rows alone are only a subset and cannot stand in.
+      await transaction
+        .update(githubPushObservations)
+        .set({
+          state: "complete",
+          knownShas: [...source.commitShas],
+          completedAt: now,
+          errorCode: null,
+          leaseUntil: null,
+        })
+        .where(
+          and(
+            unexpandedRefPush,
+            eq(githubPushObservations.repositoryId, repair.repositoryId),
+            eq(
+              githubPushObservations.repositoryNameSnapshot,
+              repair.repository
+            ),
+            eq(githubPushObservations.refName, repair.refName),
+            eq(githubPushObservations.afterSha, repair.desiredHeadSha),
+            eq(githubPushObservations.account, repair.account),
+            inArray(githubPushObservations.state, ["pending", "deferred"]),
+            sql`exists (
+          select 1 from ${githubAccountCheckpoints}
+          where ${githubAccountCheckpoints.account} = ${repair.account}
+            and ${githubAccountCheckpoints.refBackfillSinceAt} = ${repair.coverageSinceAt.toISOString()}::timestamptz
+        )`
+          )
+        );
+    }
     await requestGitHubProjectionAfterRefRepair(
       transaction,
       repair.repositoryId

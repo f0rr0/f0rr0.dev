@@ -15,6 +15,7 @@ import {
   pullRequestFromGitHub,
   repositoryFrom,
   trackedGitHubAccountFromUserId,
+  ZERO_SHA,
 } from "@/lib/github-commits-core";
 import type {
   GitHubCommit,
@@ -33,7 +34,6 @@ const GITHUB_PULL_REQUEST_COMMIT_LIMIT = 250;
 const GITHUB_GRAPHQL_NODE_BATCH_SIZE = 100;
 const GITHUB_GRAPHQL_SECONDARY_LIMIT_WAIT_MS = 60_000;
 const MAXIMUM_DURABLE_PUSH_COMMIT_FALLBACK = 100;
-const ZERO_SHA = "0".repeat(40);
 
 type JsonObject = Record<string, unknown>;
 
@@ -1681,6 +1681,37 @@ export const fetchGitHubCurrentRefMembership = async (
     row.account,
     async (token) => await refHistoryWithToken(row, token, options)
   );
+
+export const isResumablePush = (row: GitHubActivityPushObservationReference) =>
+  row.beforeSha === ZERO_SHA &&
+  row.expectedCommitCount === null &&
+  row.historyUntilAt === null;
+
+// Sparse new-branch observations and complete ref repairs ask GitHub for
+// identical ancestry. Preserve the observed tip even if the live branch moves.
+export const fetchGitHubPushHistorySlice = async (
+  row: GitHubActivityPushObservationReference & {
+    historyProgress: GitHubRefRepairProgress | null;
+  },
+  options: RefHistoryOptions
+) => {
+  if (!isResumablePush(row)) {
+    return await fetchGitHubPushObservationSource(row, options);
+  }
+  return await fetchGitHubCurrentRefMembership(
+    {
+      account: row.account,
+      coverageSinceAt: row.historySinceAt,
+      headSha: row.afterSha,
+      observedAt: row.observedAt,
+      progress: row.historyProgress,
+      refName: row.refName,
+      repository: row.repository,
+      repositoryId: row.repositoryId,
+    },
+    options
+  );
+};
 
 const fetchGitHubPullRequestDiffWithToken = async (
   row: GitHubPullRequestDiffReference,

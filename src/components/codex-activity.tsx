@@ -1,5 +1,8 @@
 "use client";
 
+import { useState } from "react";
+import type { ReactNode } from "react";
+
 import { SiteSection } from "@/components/site-page";
 import {
   TooltipContent,
@@ -33,6 +36,40 @@ export const activityThresholds = (counts: number[]) => {
   );
 };
 
+// One trigger handles the whole grid. Each active day keeps its own tab
+// stop and exact accessible label, even before JavaScript is available.
+const ActivityGrid = ({
+  children,
+  label,
+}: {
+  children: ReactNode;
+  label: string;
+}) => {
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const targetDay = (event: { target: EventTarget }) => {
+    setAnchor(event.target instanceof HTMLButtonElement ? event.target : null);
+  };
+  return (
+    <TooltipTrigger
+      render={<div />}
+      role="group"
+      aria-label={label}
+      className="grid auto-cols-fr grid-flow-col grid-rows-7 gap-0.5 sm:gap-1"
+      onFocus={targetDay}
+      onMouseOver={targetDay}
+      payload={
+        anchor && (
+          <TooltipContent anchor={anchor}>
+            {anchor.dataset.tooltip}
+          </TooltipContent>
+        )
+      }
+    >
+      {children}
+    </TooltipTrigger>
+  );
+};
+
 const ActivityHeatmap = ({
   mode,
   series,
@@ -46,10 +83,8 @@ const ActivityHeatmap = ({
   const leadingDays = date(series.values[0]?.day ?? "1970-01-04").getUTCDay();
   return (
     <figure>
-      <div
-        aria-label={`${mode} token activity${series.partial ? ", partial data" : ""}`}
-        className="grid auto-cols-fr grid-flow-col grid-rows-7 gap-0.5 sm:gap-1"
-        role="group"
+      <ActivityGrid
+        label={`${mode} token activity${series.partial ? ", partial data" : ""}`}
       >
         {Array.from({ length: leadingDays }, (_, index) => (
           <span aria-hidden="true" key={`leading-${String(index)}`} />
@@ -68,26 +103,22 @@ const ActivityHeatmap = ({
                   : band === 2
                     ? "bg-primary/70"
                     : "bg-primary";
-          const dayLabel = formatDate(mode === "weekly" ? weekStart(day) : day);
           const className = `aspect-square min-w-0 rounded-heatmap ${color}`;
           if (tokens === 0) {
             return <span aria-hidden="true" className={className} key={day} />;
           }
+          const dayLabel = formatDate(mode === "weekly" ? weekStart(day) : day);
           return (
-            <TooltipTrigger
+            <button
               key={day}
-              payload={
-                <TooltipContent>
-                  {dayLabel} · {compactNumber.format(tokens)} tokens
-                </TooltipContent>
-              }
+              data-tooltip={`${dayLabel} · ${compactNumber.format(tokens)} tokens`}
               aria-label={`${dayLabel}: ${number.format(tokens)} tokens`}
               className={`${className} focus-visible:ring-ring outline-none focus-visible:z-10 focus-visible:ring-2`}
               type="button"
             />
           );
         })}
-      </div>
+      </ActivityGrid>
       <TokenMonthAxis calendarOffset={leadingDays} values={series.values} />
     </figure>
   );

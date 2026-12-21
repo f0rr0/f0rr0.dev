@@ -132,6 +132,16 @@ the retained membership and new commits together. Merges, gaps, rewrites and
 changes to the coverage window use the complete paginated history. Partial
 membership is never published.
 
+A full ref scan can also complete an empty new-branch observation from the
+ref poller when its account, coverage boundary, repository, branch and tip
+match. Both writes use the same transaction. The observation receives all
+reachable commit IDs, including untracked authors. An incremental ref update
+cannot supply this evidence. If the branch moves, the observation still
+scans its original tip. Long scans save complete pages in `history_progress`
+under the worker lease and resume at the next cursor. A new coverage boundary
+or repository name restarts the scan. A stronger webhook replaces the saved
+progress and invalidates the old lease.
+
 Once verified, public, private, and internal repository facts remain usable
 after an access change. An unverified repository is unknown and is omitted.
 The current validation release does not redact known-private activity; that

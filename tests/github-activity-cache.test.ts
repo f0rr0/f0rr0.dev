@@ -72,7 +72,17 @@ test("cron and page readers share content while status, ordering and visibility 
   );
   try {
     expect(await getInitialGitHubActivity()).toEqual(page);
+    cache.get.mockClear();
+    head.mockImplementationOnce(async () => {
+      await Bun.sleep(5);
+      return {
+        etag: "head",
+        head: page.head,
+        orderingRevision: page.orderingRevision,
+      };
+    });
     expect(await getInitialGitHubActivity()).toEqual(page);
+    expect(cache.get).toHaveBeenCalledTimes(1);
     await publishGitHubActivity(Date.now() + 10_000);
     await publishGitHubActivity(Date.now() + 10_000);
     const [[, initial]] = request.mock.calls;

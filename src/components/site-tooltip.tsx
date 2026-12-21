@@ -50,6 +50,7 @@ const TooltipContent = ({
   if (!preview) {
     return (
       <UpstreamTooltipContent
+        anchor={anchor}
         className={cn("text-sm motion-reduce:animate-none", className)}
         side={side}
         sideOffset={sideOffset}

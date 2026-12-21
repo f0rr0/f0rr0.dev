@@ -12,7 +12,7 @@ const GITHUB_LOGIN = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i;
 const PULL_REQUEST_ACTION = /^[a-z][a-z_]{0,39}$/;
 const REPOSITORY_FULL_NAME =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}$/;
-const ZERO_SHA = "0".repeat(40);
+export const ZERO_SHA = "0".repeat(40);
 
 export type TrackedGitHubAccount = string;
 

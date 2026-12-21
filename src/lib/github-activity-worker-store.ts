@@ -28,6 +28,7 @@ import type {
   GitHubActivityCommitReference,
   GitHubActivityCommitSource,
   GitHubActivityPushObservationSource,
+  GitHubRefRepairProgress,
 } from "@/lib/github-activity-processor";
 import { validateGitHubPushObservationCommitShas } from "@/lib/github-activity-processor";
 import {
@@ -53,6 +54,7 @@ import type { StoredPullRequestSnapshot } from "@/lib/github-pull-request-store"
 import { requestGitHubWorkUnitProjection } from "@/lib/github-work-unit-projection-state";
 import {
   pushDue,
+  waitingForRefHistory,
   signalDue,
   enrichmentDue,
   discoveryDue,
@@ -82,6 +84,7 @@ export interface ClaimedGitHubPushObservation {
   afterSha: string;
   beforeSha: string;
   expectedCommitCount: number | null;
+  historyProgress: GitHubRefRepairProgress | null;
   historySinceAt: Date;
   historyUntilAt: Date | null;
   id: string;
@@ -251,7 +254,8 @@ export const claimGitHubPushObservations = async (
   limit: number,
   activeAccounts: readonly TrackedGitHubAccount[],
   now = new Date(),
-  scope?: GitHubActivityWorkerScope
+  scope?: GitHubActivityWorkerScope,
+  includeRefs = false
 ): Promise<readonly ClaimedGitHubPushObservation[]> => {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8) {
     throw new RangeError("The GitHub observation claim limit is invalid.");
@@ -290,11 +294,14 @@ export const claimGitHubPushObservations = async (
         and(
           inArray(githubPushObservations.account, [...activeAccounts]),
           githubPushObservationInWorkerScope(scope),
-          pushDue(now)
+          pushDue(now),
+          includeRefs ? sql`not (${waitingForRefHistory})` : undefined
         )
       )
       .orderBy(
         sql`CASE WHEN ${githubPushObservations.state} = 'pending' THEN 0 ELSE 1 END`,
+        // Large resumable scans must not block a fresh event or webhook.
+        asc(sql`${githubPushObservations.historyProgress} is not null`),
         desc(githubPushObservations.observedAt),
         asc(githubPushObservations.leaseUntil),
         asc(githubPushObservations.id)
@@ -330,6 +337,7 @@ export const claimGitHubPushObservations = async (
         .returning({
           id: githubPushObservations.id,
           knownShas: githubPushObservations.knownShas,
+          historyProgress: githubPushObservations.historyProgress,
         });
       if (updated === undefined) {
         continue;
@@ -341,6 +349,7 @@ export const claimGitHubPushObservations = async (
         beforeSha: candidate.beforeSha,
         expectedCommitCount: candidate.expectedCommitCount,
         historySinceAt: candidate.historySinceAt,
+        historyProgress: updated.historyProgress,
         historyUntilAt: candidate.historyUntilAt,
         id: candidate.id,
         knownShas: updated.knownShas,
@@ -357,6 +366,32 @@ export const claimGitHubPushObservations = async (
     }
     return claimed;
   });
+};
+
+const leasedPush = (observation: ClaimedGitHubPushObservation) =>
+  and(
+    observationIdentity(observation),
+    eq(githubPushObservations.state, "processing"),
+    eq(githubPushObservations.leaseToken, observation.leaseToken)
+  );
+
+export const checkpointGitHubPushHistory = async (
+  observation: ClaimedGitHubPushObservation,
+  historyProgress: GitHubRefRepairProgress
+) => {
+  const [saved] = await getDatabase()
+    .update(githubPushObservations)
+    .set({
+      historyProgress,
+      attemptCount: 0,
+      errorCode: null,
+      leaseToken: null,
+      leaseUntil: null,
+      state: "pending",
+    })
+    .where(leasedPush(observation))
+    .returning({ id: githubPushObservations.id });
+  return saved !== undefined;
 };
 
 export const completeGitHubPushObservation = async (
@@ -379,13 +414,7 @@ export const completeGitHubPushObservation = async (
     const [locked] = await transaction
       .select({ id: githubPushObservations.id })
       .from(githubPushObservations)
-      .where(
-        and(
-          observationIdentity(observation),
-          eq(githubPushObservations.state, "processing"),
-          eq(githubPushObservations.leaseToken, observation.leaseToken)
-        )
-      )
+      .where(leasedPush(observation))
       .for("update");
     if (locked === undefined) {
       return { insertedCommits: 0, stale: true };
@@ -409,19 +438,14 @@ export const completeGitHubPushObservation = async (
       .update(githubPushObservations)
       .set({
         knownShas: [...source.commitShas],
+        historyProgress: null,
         completedAt: now,
         errorCode: null,
         leaseToken: null,
         leaseUntil: null,
         state: "complete",
       })
-      .where(
-        and(
-          observationIdentity(observation),
-          eq(githubPushObservations.state, "processing"),
-          eq(githubPushObservations.leaseToken, observation.leaseToken)
-        )
-      );
+      .where(leasedPush(observation));
     return { insertedCommits: inserted.length, stale: false };
   });
 };
@@ -440,13 +464,7 @@ export const deferGitHubPushObservation = async (
       leaseUntil: dueAt(observation.attemptCount, now, retryAt),
       state: "deferred",
     })
-    .where(
-      and(
-        observationIdentity(observation),
-        eq(githubPushObservations.state, "processing"),
-        eq(githubPushObservations.leaseToken, observation.leaseToken)
-      )
-    );
+    .where(leasedPush(observation));
 };
 
 export const releaseGitHubPushObservation = async (
@@ -461,13 +479,7 @@ export const releaseGitHubPushObservation = async (
       leaseUntil: observation.priorRetryAt,
       state: observation.priorState,
     })
-    .where(
-      and(
-        observationIdentity(observation),
-        eq(githubPushObservations.state, "processing"),
-        eq(githubPushObservations.leaseToken, observation.leaseToken)
-      )
-    );
+    .where(leasedPush(observation));
 };
 
 export const markGitHubPushObservationUnavailable = async (
@@ -483,14 +495,9 @@ export const markGitHubPushObservationUnavailable = async (
       leaseToken: null,
       leaseUntil: null,
       state: "unavailable",
+      historyProgress: null,
     })
-    .where(
-      and(
-        observationIdentity(observation),
-        eq(githubPushObservations.state, "processing"),
-        eq(githubPushObservations.leaseToken, observation.leaseToken)
-      )
-    );
+    .where(leasedPush(observation));
 };
 
 export const claimGitHubCommitsForEnrichment = async (

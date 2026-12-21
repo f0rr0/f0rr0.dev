@@ -1,6 +1,6 @@
 import { env } from "@/env";
 import { reconcileGitHubRefs } from "@/lib/github-commits";
-import type { GITHUB_REFS_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
+import type { GITHUB_WORKER_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
 import {
   GITHUB_REFS_EXECUTION_DURATION_MS,
   githubCronStatusFromFailedAccounts,
@@ -10,7 +10,8 @@ import { reportOperationalError } from "@/lib/operational-error";
 import { hasBearerSecret } from "@/lib/request-auth";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 30 satisfies typeof GITHUB_REFS_MAX_DURATION_SECONDS;
+export const maxDuration =
+  60 satisfies typeof GITHUB_WORKER_MAX_DURATION_SECONDS;
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
