@@ -1,6 +1,6 @@
 import { env } from "@/env";
 import { syncGitHubAccounts } from "@/lib/github-commits";
-import type { GITHUB_ROUTINE_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
+import type { GITHUB_WORKER_MAX_DURATION_SECONDS } from "@/lib/github-cron-config";
 import {
   GITHUB_CRON_EXECUTION_DURATION_MS,
   githubCronStatusFromFailedAccounts,
@@ -10,7 +10,7 @@ import { hasBearerSecret } from "@/lib/request-auth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration =
-  15 satisfies typeof GITHUB_ROUTINE_MAX_DURATION_SECONDS;
+  60 satisfies typeof GITHUB_WORKER_MAX_DURATION_SECONDS;
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {

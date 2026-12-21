@@ -21,8 +21,10 @@ import {
   githubPullRequestSignals,
   githubPushObservations,
   githubRefGenerations,
+  githubRepositories,
   githubRepositoryRefs,
 } from "@/db/schema";
+import { ZERO_SHA } from "@/lib/github-commits-core";
 
 // pg_cron uses the database clock. Workers repeat these checks with their
 // transaction's claim time before acquiring a lease.
@@ -165,3 +167,33 @@ export const eligibleRefRepair = (input: {
       ? undefined
       : eq(githubRepositoryRefs.repositoryId, input.repositoryId)
   );
+
+// Only synthetic new-branch pushes ask for the same unbounded history as a
+// full ref scan. Never substitute a ref for a comparison or provider evidence.
+export const unexpandedRefPush = and(
+  eq(githubPushObservations.source, "refs"),
+  eq(githubPushObservations.beforeSha, ZERO_SHA),
+  isNull(githubPushObservations.expectedCommitCount),
+  isNull(githubPushObservations.historyUntilAt),
+  isNull(githubPushObservations.historySinceAt),
+  isNull(githubPushObservations.historyProgress),
+  sql`cardinality(${githubPushObservations.knownShas}) = 0`
+);
+
+// When a ref moves, loses access or fails, the independent observation
+// immediately becomes claimable again using its original immutable tip.
+export const waitingForRefHistory = and(
+  unexpandedRefPush,
+  sql`exists (
+    select 1 from ${githubRepositoryRefs}
+    join ${githubRepositories} on ${githubRepositories.id} = ${githubRepositoryRefs.repositoryId}
+    left join ${githubRefGenerations} using (repository_id,ref_name)
+    where ${githubRepositoryRefs.repositoryId} = ${githubPushObservations.repositoryId}
+      and ${githubRepositoryRefs.refName} = ${githubPushObservations.refName}
+      and ${githubRepositoryRefs.headSha} = ${githubPushObservations.afterSha}
+      and ${githubRepositories.fullName} = ${githubPushObservations.repositoryNameSnapshot}
+      and ${githubRepositoryRefs.repairError} is null
+      and ${githubRefGenerations.repositoryId} is null
+      and ${eligibleRefRepair({ activeRepairsEnabled: true, coverageSinceAt: null })}
+  )`
+);

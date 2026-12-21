@@ -9,6 +9,9 @@ import { getDatabase } from "@/db/client";
 import { publicPageRefreshes as pages } from "@/db/schema";
 import type { PublicPath } from "@/lib/public-page-versions";
 
+// A digest change must refresh the stored target even on an idle deployment.
+const TOKEN_DETAILS_FORMAT = "2";
+
 export type Source = "github" | "codex";
 export type PageStamps = Partial<
   Record<"githubDay" | "githubOrder" | "githubHead" | "codexDay", string>
@@ -18,7 +21,11 @@ export interface PageRefresh {
   versions: PageStamps &
     Partial<
       Record<
-        Source | "visibility" | "verifyAfter" | `${Source}Revision`,
+        | Source
+        | "codexFormat"
+        | "visibility"
+        | "verifyAfter"
+        | `${Source}Revision`,
         string
       >
     >;
@@ -34,10 +41,13 @@ export const queuePages = (
 ) => {
   const stamp = `${source}Revision`;
   const day = `${source}Day`;
-  const values = Object.entries(versions).map(
-    ([path, version]) =>
-      sql`(${path}, ${JSON.stringify({ ...stamps, [source]: version, [stamp]: revision })}::jsonb)`
-  );
+  const values = Object.entries(versions).map(([path, version]) => {
+    const format =
+      path === "/tokens" && source === "codex"
+        ? { codexFormat: TOKEN_DETAILS_FORMAT }
+        : {};
+    return sql`(${path}, ${JSON.stringify({ ...stamps, ...format, [source]: version, [stamp]: revision })}::jsonb)`;
+  });
   // The homepage has two independent producers. Merge atomically without
   // changing a live lease. Only rendered changes invalidate a successful warm.
   return sql`
@@ -82,6 +92,7 @@ const codexBehind = (now: SQL) =>
   left join public.public_page_refreshes p on p.path='/tokens'
   where r.scope='views' and (
     p.versions->>'codexRevision' is distinct from r.revision::text
+    or p.versions->>'codexFormat' is distinct from ${TOKEN_DETAILS_FORMAT}::text
     or p.versions->>'codexDay' is distinct from to_char(${now} at time zone 'UTC','YYYY-MM-DD')
   )
 )`

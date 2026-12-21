@@ -27,7 +27,11 @@ const contentKey = (
   ]);
 
 export const getInitialGitHubActivity = async () => {
-  const fallbackRead = readRuntimeCache<PublicGitHubActivityPage>(FALLBACK_KEY);
+  let ready: PublicGitHubActivityPage | null = null;
+  const fallbackRead = (async () => {
+    ready = await readRuntimeCache<PublicGitHubActivityPage>(FALLBACK_KEY);
+    return ready;
+  })();
   let cacheWrites: Promise<unknown> | undefined;
   let bodyRead: Promise<PublicGitHubActivityPage> | undefined;
   const readBody = async () =>
@@ -39,15 +43,18 @@ export const getInitialGitHubActivity = async () => {
   const healthyRead = (async () => {
     const live = await readPublicGitHubActivityHead();
     observedFeed = live.head.feedRevision;
+    // A fast fallback hit avoids unpacking the same page twice. A slow
+    // fallback must never serialize two cache timeouts on navigation.
+    const current = (value: PublicGitHubActivityPage | null) =>
+      value?.head.feedRevision === live.head.feedRevision &&
+      value.orderingRevision === live.orderingRevision;
     const [versioned, fallback] = await Promise.all([
-      readRuntimeCache<PublicGitHubActivityPage>(contentKey(live)),
+      current(ready)
+        ? null
+        : readRuntimeCache<PublicGitHubActivityPage>(contentKey(live)),
       fallbackRead,
     ]);
-    const cached =
-      fallback?.head.feedRevision === live.head.feedRevision &&
-      fallback.orderingRevision === live.orderingRevision
-        ? fallback
-        : versioned;
+    const cached = current(fallback) ? fallback : versioned;
     const snapshot = cached ?? (await readBody());
     const page =
       snapshot.head.feedRevision === live.head.feedRevision &&

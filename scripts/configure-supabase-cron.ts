@@ -19,6 +19,7 @@ import {
   GITHUB_HEAD_REFS_CRON_JOB,
   GITHUB_REF_REPOSITORY_BATCH_SIZE,
   GITHUB_REFS_HTTP_TIMEOUT_MS,
+  PUBLIC_PAGES_HTTP_TIMEOUT_MS,
   GITHUB_SUMMARY_CRON_JOB,
   GITHUB_WORKER_HTTP_TIMEOUT_MS,
   GITHUB_WORKER_CRON_JOB,
@@ -225,7 +226,7 @@ export const supabaseCronJobsFrom = (
       schedule: "* * * * *",
       urlName: PAGES_URL_NAME,
       url: urls.pages,
-      timeout: 30_000,
+      timeout: PUBLIC_PAGES_HTTP_TIMEOUT_MS,
       enabled: true,
     },
     {

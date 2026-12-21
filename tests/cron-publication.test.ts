@@ -103,7 +103,7 @@ test("GitHub workers leave page reads to the revision-aware publisher", async ()
   const result: workWorker.GitHubActivityWorkerResult = {
     commits: stage,
     deadlineReached: false,
-    observations: stage,
+    observations: { ...stage, checkpointed: 0 },
     projection: null,
     pullRequests: stage,
     pullRequestDiscovery: stage,

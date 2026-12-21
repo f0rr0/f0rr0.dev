@@ -544,6 +544,7 @@ export const githubPushObservations = pgTable(
       .notNull()
       .default(sql`ARRAY[]::text[]`),
     expectedCommitCount: integer("expected_commit_count"),
+    historyProgress: jsonb("history_progress").$type<GitHubRefRepairProgress>(),
     historySinceAt: timestamp("history_since_at", {
       mode: "date",
       withTimezone: true,

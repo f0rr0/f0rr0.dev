@@ -127,7 +127,7 @@ const workerResult = (
 ): GitHubActivityWorkerResult => ({
   commits: emptyWorkerStage(),
   deadlineReached: false,
-  observations: emptyWorkerStage(),
+  observations: { ...emptyWorkerStage(), checkpointed: 0 },
   projection: null,
   pullRequests: emptyWorkerStage(),
   pullRequestDiscovery: emptyWorkerStage(),
@@ -543,7 +543,10 @@ describe("GitHub factual history backfill", () => {
         runWorker: async (options) => {
           workerOptions.push(options);
           return workerResult({
-            observations: emptyWorkerStage({ claimed: 1, completed: 1 }),
+            observations: {
+              ...emptyWorkerStage({ claimed: 1, completed: 1 }),
+              checkpointed: 0,
+            },
           });
         },
       }

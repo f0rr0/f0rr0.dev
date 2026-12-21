@@ -42,7 +42,10 @@ The job calls `POST /api/cron/codex-stats` at minutes 7, 22, 37, and 52 each hou
 using `Authorization: Bearer <CRON_SECRET>`. Check the job in Supabase Cron and
 `codex_accounts.snapshot_at` after it runs. Changes to the displayed totals or chart queue Home
 for the next five-minute refresh. Changes to the detail views queue Tokens
-on the same schedule. A backfill that only changes history leaves Home alone.
+on the same schedule. The Tokens digest includes the visible tool rankings,
+their totals and distinct counts, chart history, highlights and limits.
+Changes confined to undisplayed rankings or provider metadata keep the
+current HTML. A backfill that only changes history leaves Home alone.
 A successful poll still records the latest source timestamps. Timestamp-only
 changes to daily analytics preserve the public revision. A value correction,
 account change, backfill or new UTC day still triggers a publication check.

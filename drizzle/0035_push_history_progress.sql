@@ -1,0 +1,1 @@
+ALTER TABLE "github_push_observations" ADD COLUMN "history_progress" jsonb;

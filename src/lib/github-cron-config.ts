@@ -30,12 +30,16 @@ export const GITHUB_CRON_EXECUTION_DURATION_MS =
   GITHUB_ROUTINE_MAX_DURATION_SECONDS * 1000;
 // The daily inventory and the ref scan each get at most one routine budget.
 // Leave the final two seconds for finishing the lease and returning to pg_net.
-export const GITHUB_REFS_MAX_DURATION_SECONDS = 30 as const;
+const GITHUB_REFS_MAX_DURATION_SECONDS = 30;
 export const GITHUB_REFS_HTTP_TIMEOUT_MS =
   GITHUB_REFS_MAX_DURATION_SECONDS * 1000;
 export const GITHUB_REFS_EXECUTION_DURATION_MS =
   GITHUB_REFS_HTTP_TIMEOUT_MS - 2000;
+// Next groups compatible routes into the same Vercel function. Share the
+// platform ceiling across scheduled work while keeping each request's own
+// execution deadline and pg_net timeout independent.
 export const GITHUB_WORKER_MAX_DURATION_SECONDS = 60 as const;
+export const PUBLIC_PAGES_HTTP_TIMEOUT_MS = 30_000;
 // Leave time for snapshot publication and bounded page warming.
 export const GITHUB_WORKER_EXECUTION_DURATION_MS = 50 * 1000;
 export const GITHUB_WORKER_HTTP_TIMEOUT_MS =

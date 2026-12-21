@@ -12,6 +12,7 @@ import {
   fetchGitHubActivityCommitSource,
   fetchGitHubAssociatedPullRequests,
   fetchGitHubCurrentRefMembership,
+  fetchGitHubPushHistorySlice,
   fetchGitHubPullRequestMembership,
   fetchGitHubPullRequestSnapshot,
   fetchGitHubPullRequestMembershipWithToken,
@@ -1878,6 +1879,39 @@ describe("resumable current-head history", () => {
       ...row,
       progress: first.progress,
     });
+    assert.ok("commits" in next);
+    expect(next.commitShas).toEqual([olderSha, headSha]);
+    expect(next.commits.map(({ sha }) => sha)).toEqual([olderSha]);
+    expect(cursors).toEqual([null, "older"]);
+  });
+
+  test("a sparse push resumes from its pinned history without rereading pages", async () => {
+    const cursors: (string | null)[] = [];
+    globalThis.fetch = mockFetch(async (_, init) => {
+      const { variables } = JSON.parse(await new Response(init?.body).text());
+      cursors.push(variables.cursor);
+      return variables.cursor === null
+        ? page(headSha, "older")
+        : page(olderSha, null, true);
+    });
+    const push = {
+      ...row,
+      afterSha: headSha,
+      beforeSha: "0".repeat(40),
+      expectedCommitCount: null,
+      historySinceAt: row.coverageSinceAt,
+      historyUntilAt: null,
+      knownShas: [],
+      historyProgress: null,
+    };
+    const first = await fetchGitHubPushHistorySlice(push, {
+      yieldAt: Date.now(),
+    });
+    assert.ok("progress" in first);
+    const next = await fetchGitHubPushHistorySlice(
+      { ...push, historyProgress: first.progress },
+      {}
+    );
     assert.ok("commits" in next);
     expect(next.commitShas).toEqual([olderSha, headSha]);
     expect(next.commits.map(({ sha }) => sha)).toEqual([olderSha]);

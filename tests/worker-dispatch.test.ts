@@ -9,9 +9,17 @@ import { drizzle } from "drizzle-orm/pglite";
 
 import * as database from "../src/db/client";
 import { githubRepositoryRefs } from "../src/db/schema";
+import {
+  claimGitHubPushObservations,
+  checkpointGitHubPushHistory,
+  completeGitHubPushObservation,
+} from "../src/lib/github-activity-worker-store";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
 import {
   advanceUnchangedGitHubHeads,
+  beginGitHubEventPoll,
+  persistAccountIntake,
+  CheckpointConflictError,
   persistGitHubRepositoryRefPage,
 } from "../src/lib/github-commits-store";
 import { GITHUB_REFS_EXECUTION_DURATION_MS } from "../src/lib/github-cron-config";
@@ -106,7 +114,7 @@ beforeAll(async () => {
       repository_id text,repository_name_snapshot text,ref_name text,
       after_sha text,before_sha text,completed_at timestamptz,
       known_shas text[],expected_commit_count integer,observed_at timestamptz,
-      provider_created_at timestamptz,attempt_count integer,error_code text,
+      provider_created_at timestamptz,attempt_count integer default 0,error_code text,
       history_since_at timestamptz,history_until_at timestamptz,lease_token uuid
     );
     create table github_pull_requests (
@@ -178,6 +186,7 @@ beforeAll(async () => {
     "0031_page_refreshes",
     "0032_ref_repair_progress",
     "0033_advance_ref_memberships",
+    "0035_push_history_progress",
   ]) {
     await db.exec(await Bun.file(`drizzle/${file}.sql`).text());
   }
@@ -201,6 +210,47 @@ beforeEach(async () => {
     "insert into github_account_checkpoints values ($1,false,'2025-01-01')",
     [TRACKED_GITHUB_ACCOUNTS[0]]
   );
+});
+
+test("an unchanged poll only advances its own checkpoint and honors pause and backoff", async () => {
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  try {
+    const [account] = TRACKED_GITHUB_ACCOUNTS;
+    const now = new Date("2026-01-02T00:00:00Z");
+    const later = new Date(now.getTime() + 600_000);
+    const first = await beginGitHubEventPoll(account, now);
+    expect(first.shouldPoll).toBe(true);
+    expect((await beginGitHubEventPoll(account, now)).shouldPoll).toBe(false);
+    const input = {
+      account,
+      events: [],
+      gap: null,
+      expectedCheckpoint: first.checkpoint,
+      latestEventId: null,
+      eventsNextPollAt: later,
+      eventsEtag: "etag",
+    };
+    expect((await persistAccountIntake(input)).pushes).toBe(0);
+    expect(
+      (await beginGitHubEventPoll(account, new Date(now.getTime() + 120_000)))
+        .shouldPoll
+    ).toBe(false);
+    const next = await beginGitHubEventPoll(account, later);
+    expect(next.shouldPoll).toBe(true);
+    expect(next.checkpoint.eventsEtag).toBe("etag");
+    await assert.rejects(persistAccountIntake(input), CheckpointConflictError);
+    await db.exec("update github_account_checkpoints set paused=true");
+    expect(
+      (await beginGitHubEventPoll(account, new Date(later.getTime() + 120_000)))
+        .shouldPoll
+    ).toBe(false);
+    await db.exec("truncate github_account_checkpoints");
+    expect((await beginGitHubEventPoll(account, later)).shouldPoll).toBe(true);
+  } finally {
+    get.mockRestore();
+  }
 });
 
 test("event polling respects every account’s next poll time and pause state", async () => {
@@ -523,6 +573,74 @@ test("checkpoint and retry state follow only the leased head and lineage", async
   }
 });
 
+test("only complete matching ref histories can satisfy a sparse push", async () => {
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const head = "a".repeat(40);
+  const old = "b".repeat(40);
+  const claim = async () =>
+    await claimGitHubPushObservations(
+      8,
+      TRACKED_GITHUB_ACCOUNTS,
+      new Date(),
+      undefined,
+      true
+    );
+  try {
+    await db.exec(`insert into github_repositories(id,full_name) values ('1','f0rr0/example');
+      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha)
+        values ('1','refs/heads/main',gen_random_uuid(),repeat('a',40));
+      insert into github_push_observations(account,source,repository_id,repository_name_snapshot,ref_name,before_sha,after_sha,known_shas,state,observed_at)
+        select account,'refs','1','f0rr0/example','refs/heads/main',repeat('0',40),repeat('a',40),array[]::text[],'pending',now() from github_account_checkpoints`);
+    expect(await claim()).toHaveLength(0);
+    const [repair] = await claimGitHubRefRepairs({ limit: 1 });
+    assert.ok(repair?.active);
+    await completeGitHubRefRepair(repair, {
+      commitShas: [old, head],
+      commits: [],
+    });
+    expect(
+      (await db.query("select state,known_shas from github_push_observations"))
+        .rows
+    ).toEqual([{ state: "complete", known_shas: [old, head] }]);
+    await db.exec(`delete from github_ref_generations;
+      update github_push_observations set state='pending',known_shas='{}',completed_at=null;
+      update github_repository_refs set head_sha=repeat('c',40)`);
+    const [first] = await claim();
+    expect(first).toBeDefined();
+    const progress = {
+      commitShas: [head],
+      commits: [],
+      coverageSinceAt: first.historySinceAt.toISOString(),
+      cursors: ["next"],
+      repository: first.repository,
+    };
+    expect(await checkpointGitHubPushHistory(first, progress)).toBe(true);
+    const [next] = await claim();
+    expect(next).toBeDefined();
+    expect(next.historyProgress).toEqual(progress);
+    expect(next.attemptCount).toBe(1);
+    expect(await checkpointGitHubPushHistory(first, progress)).toBe(false);
+    const source = { commitShas: [old, head], commits: [] };
+    expect((await completeGitHubPushObservation(first, source)).stale).toBe(
+      true
+    );
+    expect((await completeGitHubPushObservation(next, source)).stale).toBe(
+      false
+    );
+    expect(
+      (
+        await db.query(
+          "select state,history_progress from github_push_observations"
+        )
+      ).rows
+    ).toEqual([{ state: "complete", history_progress: null }]);
+  } finally {
+    get.mockRestore();
+  }
+});
+
 test("linear ref advances retain earlier members atomically and a rewrite removes them", async () => {
   const orm = drizzle(db);
   const get = spyOn(database, "getDatabase").mockReturnValue(
@@ -616,6 +734,7 @@ test("the page clock catches missed publications and both day boundaries without
     "update github_public_feed_head set ordering_revision=2",
     "update github_public_feed_head set head_content_revision=2",
     "update codex_public_revisions set revision=2",
+    "update public_page_refreshes set versions=versions-'codexFormat' where path='/tokens'",
     "delete from public_page_refreshes where path='/work'",
   ]) {
     await db.exec(`begin; ${change}`);

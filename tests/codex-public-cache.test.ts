@@ -14,6 +14,7 @@ import {
   createCodexAccountSnapshot,
 } from "../src/lib/codex/stats";
 import * as publication from "../src/lib/public-page-store";
+import { tokenDetailsVersion } from "../src/lib/public-page-versions";
 import { readRuntimeCache } from "../src/lib/runtime-cache";
 import { env, installRuntimeCache } from "./helpers";
 
@@ -75,6 +76,75 @@ const restore = (state: ReturnType<typeof setup>) => {
   state.body.mockRestore();
   state.cache.restore();
 };
+
+test("only rendered token details trigger page regeneration", () => {
+  const value = initial.views.stats;
+  if (value === null) {
+    throw new Error("Missing stats");
+  }
+  const data = {
+    stats: value,
+    details: initial.views.details[30],
+    historyDetails: null,
+    weekDetails: null,
+  };
+  const base = tokenDetailsVersion(data);
+  const totals = {
+    ...value.totals,
+    lifetimeTokens: { partial: false, value: 200 },
+  };
+  expect(tokenDetailsVersion({ ...data, stats: { ...value, totals } })).toBe(
+    base
+  );
+  expect(
+    tokenDetailsVersion({
+      ...data,
+      stats: {
+        ...value,
+        totals: { ...totals, totalThreads: { partial: false, value: 42 } },
+      },
+    })
+  ).not.toBe(base);
+  expect(
+    tokenDetailsVersion({
+      ...data,
+      stats: {
+        ...value,
+        limits: [
+          {
+            label: "primary",
+            usedPercent: 7,
+            resetAt: null,
+            windowDurationMins: 300,
+          },
+        ],
+      },
+    })
+  ).not.toBe(base);
+  const { plugins } = data.details;
+  if (plugins === null) {
+    throw new Error("Missing plugin section");
+  }
+  const ranked = Array.from(
+    { length: tokenPreferences.rankingLimit + 2 },
+    (_, i) => ({ label: String(i), name: String(i), value: 20 - i })
+  );
+  const version = (index: number) =>
+    tokenDetailsVersion({
+      ...data,
+      details: {
+        ...data.details,
+        plugins: {
+          ...plugins,
+          rows: ranked.map((row, i) =>
+            i === index ? { ...row, label: "updated" } : row
+          ),
+        },
+      },
+    });
+  expect(version(-1)).toBe(version(tokenPreferences.rankingLimit));
+  expect(version(-1)).not.toBe(version(0));
+});
 
 test("Codex publication skips unchanged revisions and notices token-detail backfills", async () => {
   const state = setup();

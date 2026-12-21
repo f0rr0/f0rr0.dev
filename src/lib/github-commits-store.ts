@@ -19,6 +19,7 @@ import {
   githubCommitReferenceValuesFrom,
   planGitHubBranchLineages,
   trackedGitHubAccountFrom,
+  ZERO_SHA,
 } from "@/lib/github-commits-core";
 import type {
   GitHubBranchLineageTip,
@@ -111,19 +112,21 @@ export const isGitHubAccountPaused = (
   checkpoint: GitHubAccountCheckpoint | null
 ) => checkpoint?.paused === true;
 
+const eventCheckpointFields = {
+  eventsEtag: githubAccountCheckpoints.eventsEtag,
+  eventsLastAttemptedAt: githubAccountCheckpoints.eventsLastAttemptedAt,
+  eventsLastSucceededAt: githubAccountCheckpoints.eventsLastSucceededAt,
+  eventsNextPollAt: githubAccountCheckpoints.eventsNextPollAt,
+  latestEventId: githubAccountCheckpoints.latestEventId,
+  paused: githubAccountCheckpoints.paused,
+  refBackfillSinceAt: githubAccountCheckpoints.refBackfillSinceAt,
+} as const;
+
 export const readGitHubAccountCheckpoint = async (
   account: TrackedGitHubAccount
 ): Promise<GitHubAccountCheckpoint | null> => {
   const [checkpoint] = await getDatabase()
-    .select({
-      eventsEtag: githubAccountCheckpoints.eventsEtag,
-      eventsLastAttemptedAt: githubAccountCheckpoints.eventsLastAttemptedAt,
-      eventsLastSucceededAt: githubAccountCheckpoints.eventsLastSucceededAt,
-      eventsNextPollAt: githubAccountCheckpoints.eventsNextPollAt,
-      latestEventId: githubAccountCheckpoints.latestEventId,
-      paused: githubAccountCheckpoints.paused,
-      refBackfillSinceAt: githubAccountCheckpoints.refBackfillSinceAt,
-    })
+    .select(eventCheckpointFields)
     .from(githubAccountCheckpoints)
     .where(eq(githubAccountCheckpoints.account, account))
     .limit(1);
@@ -133,44 +136,27 @@ export const readGitHubAccountCheckpoint = async (
 export const beginGitHubEventPoll = async (
   account: TrackedGitHubAccount,
   attemptedAt = new Date()
-): Promise<GitHubEventPollStart> =>
-  await getDatabase().transaction(async (transaction) => {
-    await transaction
-      .insert(githubAccountCheckpoints)
-      .values({ account })
-      .onConflictDoNothing({ target: githubAccountCheckpoints.account });
-    const selection = {
-      eventsEtag: githubAccountCheckpoints.eventsEtag,
-      eventsLastAttemptedAt: githubAccountCheckpoints.eventsLastAttemptedAt,
-      eventsLastSucceededAt: githubAccountCheckpoints.eventsLastSucceededAt,
-      eventsNextPollAt: githubAccountCheckpoints.eventsNextPollAt,
-      latestEventId: githubAccountCheckpoints.latestEventId,
-      paused: githubAccountCheckpoints.paused,
-      refBackfillSinceAt: githubAccountCheckpoints.refBackfillSinceAt,
-    } as const;
-    const [started] = await transaction
-      .update(githubAccountCheckpoints)
-      .set({ eventsLastAttemptedAt: attemptedAt })
-      .where(
-        and(
-          eq(githubAccountCheckpoints.account, account),
-          eventsDue(attemptedAt)
-        )
-      )
-      .returning(selection);
-    if (started !== undefined) {
-      return { checkpoint: started, shouldPoll: true };
-    }
-    const [checkpoint] = await transaction
-      .select(selection)
-      .from(githubAccountCheckpoints)
-      .where(eq(githubAccountCheckpoints.account, account))
-      .limit(1);
-    if (checkpoint === undefined) {
-      throw new Error("The GitHub account checkpoint could not be created.");
-    }
-    return { checkpoint, shouldPoll: false };
-  });
+): Promise<GitHubEventPollStart> => {
+  // A single conditional UPSERT both initializes and claims the poll. The
+  // conflict predicate is evaluated under PostgreSQL's row lock.
+  const [started] = await getDatabase()
+    .insert(githubAccountCheckpoints)
+    .values({ account, eventsLastAttemptedAt: attemptedAt })
+    .onConflictDoUpdate({
+      target: githubAccountCheckpoints.account,
+      set: { eventsLastAttemptedAt: attemptedAt },
+      setWhere: eventsDue(attemptedAt),
+    })
+    .returning(eventCheckpointFields);
+  if (started !== undefined) {
+    return { checkpoint: started, shouldPoll: true };
+  }
+  const checkpoint = await readGitHubAccountCheckpoint(account);
+  if (checkpoint === null) {
+    throw new Error("The GitHub account checkpoint could not be created.");
+  }
+  return { checkpoint, shouldPoll: false };
+};
 
 const persistIssue = async (
   transaction: DatabaseTransaction,
@@ -532,6 +518,7 @@ const insertPushObservations = async (
           completedAt: complete ? input.observedAt : null,
           errorCode: null,
           knownShas: [...input.push.commitShas],
+          historyProgress: null,
           expectedCommitCount: input.push.size,
           leaseToken: null,
           leaseUntil: null,
@@ -552,8 +539,6 @@ const insertPushObservations = async (
     pushes: inserted.length + promoted,
   };
 };
-
-const ZERO_SHA = "0".repeat(40);
 
 const refObservationSourceId = (input: {
   afterSha: string;
@@ -1671,7 +1656,7 @@ export const persistGitHubWebhookPullRequest = async (
   });
 
 const updateCheckpoint = async (
-  transaction: DatabaseTransaction,
+  transaction: Pick<DatabaseTransaction, "insert" | "update">,
   input: {
     account: TrackedGitHubAccount;
     eventsEtag?: string | null;
@@ -1766,15 +1751,21 @@ export const persistAccountIntake = async (input: {
     oldestAvailableEventId: string;
   } | null;
   latestEventId: string | null;
-}): Promise<GitHubIntakeResult> =>
-  await getDatabase().transaction(async (transaction) => {
-    const now = new Date();
-    const result: GitHubIntakeResult = {
-      issues: 0,
-      knownCommits: 0,
-      pullRequests: 0,
-      pushes: 0,
-    };
+}): Promise<GitHubIntakeResult> => {
+  const now = new Date();
+  const result: GitHubIntakeResult = {
+    issues: 0,
+    knownCommits: 0,
+    pullRequests: 0,
+    pushes: 0,
+  };
+  // An unchanged event feed only needs the conditional checkpoint write.
+  // Keep the exact same conflict detection as a transactional event batch.
+  if (input.events.length === 0) {
+    await updateCheckpoint(getDatabase(), input, now);
+    return result;
+  }
+  return await getDatabase().transaction(async (transaction) => {
     const pushInputs = input.events.flatMap((event) =>
       event.push === null
         ? []
@@ -1863,3 +1854,4 @@ export const persistAccountIntake = async (input: {
     await updateCheckpoint(transaction, input, now);
     return result;
   });
+};
