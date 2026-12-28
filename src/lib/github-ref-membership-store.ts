@@ -23,6 +23,7 @@ import {
   trackedGitHubAccountFrom,
 } from "@/lib/github-commits-core";
 import type { TrackedGitHubAccount } from "@/lib/github-commits-core";
+import { completedPushHistory } from "@/lib/github-push-history";
 import { resetRefRepair } from "@/lib/github-ref-repair-state";
 import { requestGitHubProjectionAfterRefRepair } from "@/lib/github-work-unit-projection-state";
 import {
@@ -583,7 +584,7 @@ export const completeGitHubRefRepair = async (
         .update(githubPushObservations)
         .set({
           state: "complete",
-          knownShas: [...source.commitShas],
+          ...completedPushHistory(source.commitShas),
           completedAt: now,
           errorCode: null,
           leaseUntil: null,

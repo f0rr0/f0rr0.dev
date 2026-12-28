@@ -253,6 +253,13 @@
       "when": 1797831079373,
       "tag": "0035_push_history_progress",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1798477069777,
+      "tag": "0036_shared_push_history",
+      "breakpoints": true
     }
   ]
 }

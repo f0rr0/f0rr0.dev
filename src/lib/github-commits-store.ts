@@ -35,6 +35,7 @@ import type {
   TrackedGitHubAccount,
 } from "@/lib/github-commits-core";
 import { persistPullRequestSnapshotInTransaction } from "@/lib/github-pull-request-store";
+import { pushHistoryShas } from "@/lib/github-push-history";
 import type { GitHubRepositoryRefPage } from "@/lib/github-reconciliation";
 import {
   refRepairOnConflict,
@@ -432,7 +433,7 @@ const insertPushObservations = async (
       .select({
         afterSha: githubPushObservations.afterSha,
         beforeSha: githubPushObservations.beforeSha,
-        knownShas: githubPushObservations.knownShas,
+        knownShas: pushHistoryShas,
         expectedCommitCount: githubPushObservations.expectedCommitCount,
         id: githubPushObservations.id,
         providerCreatedAt: githubPushObservations.providerCreatedAt,
@@ -518,6 +519,7 @@ const insertPushObservations = async (
           completedAt: complete ? input.observedAt : null,
           errorCode: null,
           knownShas: [...input.push.commitShas],
+          historyBlocks: null,
           historyProgress: null,
           expectedCommitCount: input.push.size,
           leaseToken: null,

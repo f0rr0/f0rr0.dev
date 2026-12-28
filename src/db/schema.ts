@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   date,
   foreignKey,
   index,
@@ -10,6 +11,7 @@ import {
   jsonb,
   pgTable,
   primaryKey,
+  serial,
   text,
   timestamp,
   unique,
@@ -527,6 +529,24 @@ export const githubWebhookDeliveries = pgTable(
   ]
 ).enableRLS();
 
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType: () => "bytea",
+});
+
+export const githubPushHistoryBlocks = pgTable(
+  "github_push_history_blocks",
+  {
+    id: serial("id").primaryKey(),
+    payload: bytea("payload").notNull().unique(),
+  },
+  (table) => [
+    check(
+      "github_push_history_blocks_size",
+      sql`octet_length(${table.payload}) between 20 and 320 and octet_length(${table.payload}) % 20 = 0`
+    ),
+  ]
+).enableRLS();
+
 export const githubPushObservations = pgTable(
   "github_push_observations",
   {
@@ -544,6 +564,7 @@ export const githubPushObservations = pgTable(
       .notNull()
       .default(sql`ARRAY[]::text[]`),
     expectedCommitCount: integer("expected_commit_count"),
+    historyBlocks: integer("history_blocks").array(),
     historyProgress: jsonb("history_progress").$type<GitHubRefRepairProgress>(),
     historySinceAt: timestamp("history_since_at", {
       mode: "date",
@@ -615,6 +636,10 @@ export const githubPushObservations = pgTable(
     check(
       "github_push_observations_nonnegative_count",
       sql`${table.attemptCount} >= 0 AND (${table.expectedCommitCount} IS NULL OR ${table.expectedCommitCount} >= 0)`
+    ),
+    check(
+      "github_push_observations_history_blocks",
+      sql`${table.historyBlocks} IS NULL OR (${table.state} = 'complete' AND cardinality(${table.knownShas}) = 0 AND cardinality(${table.historyBlocks}) > 0 AND array_position(${table.historyBlocks}, NULL) IS NULL)`
     ),
     check(
       "github_push_observations_history_bounds",

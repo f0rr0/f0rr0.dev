@@ -8,7 +8,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 
 import * as database from "../src/db/client";
-import { githubRepositoryRefs } from "../src/db/schema";
+import { githubPushObservations, githubRepositoryRefs } from "../src/db/schema";
 import {
   claimGitHubPushObservations,
   checkpointGitHubPushHistory,
@@ -23,6 +23,10 @@ import {
   persistGitHubRepositoryRefPage,
 } from "../src/lib/github-commits-store";
 import { GITHUB_REFS_EXECUTION_DURATION_MS } from "../src/lib/github-cron-config";
+import {
+  compactPushHistoryBatch,
+  pushHistoryShas,
+} from "../src/lib/github-push-history";
 import * as github from "../src/lib/github-reconciliation";
 import {
   checkpointGitHubRefRepair,
@@ -115,7 +119,8 @@ beforeAll(async () => {
       after_sha text,before_sha text,completed_at timestamptz,
       known_shas text[],expected_commit_count integer,observed_at timestamptz,
       provider_created_at timestamptz,attempt_count integer default 0,error_code text,
-      history_since_at timestamptz,history_until_at timestamptz,lease_token uuid
+      history_since_at timestamptz,history_until_at timestamptz,lease_token uuid,
+      unique(repository_id,ref_name,before_sha,after_sha)
     );
     create table github_pull_requests (
       account text,
@@ -187,6 +192,7 @@ beforeAll(async () => {
     "0032_ref_repair_progress",
     "0033_advance_ref_memberships",
     "0035_push_history_progress",
+    "0036_shared_push_history",
   ]) {
     await db.exec(await Bun.file(`drizzle/${file}.sql`).text());
   }
@@ -196,7 +202,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await db.exec(`truncate codex_public_revisions,github_repository_inventory_heads,github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
- github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
+ github_push_history_blocks,github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
  github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
  github_repositories,github_activity_snapshots,public_page_refreshes;`);
   await db.exec(
@@ -573,6 +579,14 @@ test("checkpoint and retry state follow only the leased head and lineage", async
   }
 });
 
+const seedSparseRefPush = async () => {
+  await db.exec(`insert into github_repositories(id,full_name) values ('1','f0rr0/example');
+      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha)
+        values ('1','refs/heads/main',gen_random_uuid(),repeat('a',40));
+      insert into github_push_observations(account,source,source_id,repository_id,repository_name_snapshot,ref_name,before_sha,after_sha,known_shas,state,observed_at)
+        select account,'refs','ref-1','1','f0rr0/example','refs/heads/main',repeat('0',40),repeat('a',40),array[]::text[],'pending',now() from github_account_checkpoints`);
+};
+
 test("only complete matching ref histories can satisfy a sparse push", async () => {
   const get = spyOn(database, "getDatabase").mockReturnValue(
     drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
@@ -588,11 +602,7 @@ test("only complete matching ref histories can satisfy a sparse push", async () 
       true
     );
   try {
-    await db.exec(`insert into github_repositories(id,full_name) values ('1','f0rr0/example');
-      insert into github_repository_refs(repository_id,ref_name,branch_lineage_id,head_sha)
-        values ('1','refs/heads/main',gen_random_uuid(),repeat('a',40));
-      insert into github_push_observations(account,source,repository_id,repository_name_snapshot,ref_name,before_sha,after_sha,known_shas,state,observed_at)
-        select account,'refs','1','f0rr0/example','refs/heads/main',repeat('0',40),repeat('a',40),array[]::text[],'pending',now() from github_account_checkpoints`);
+    await seedSparseRefPush();
     expect(await claim()).toHaveLength(0);
     const [repair] = await claimGitHubRefRepairs({ limit: 1 });
     assert.ok(repair?.active);
@@ -636,6 +646,145 @@ test("only complete matching ref histories can satisfy a sparse push", async () 
         )
       ).rows
     ).toEqual([{ state: "complete", history_progress: null }]);
+  } finally {
+    get.mockRestore();
+  }
+});
+
+const shaList = (length: number) =>
+  Array.from({ length }, (_, i) => (i + 1).toString(16).padStart(40, "0"));
+
+test("compaction shares exact blocks, resumes safely and preserves every ordered SHA", async () => {
+  const orm = drizzle(db);
+  const shas = shaList(3190);
+  const other = [...shas.slice(0, -1), "f".repeat(40)];
+  const seed = async (state: string, commits: string[]) => {
+    await db.query(
+      "insert into github_push_observations (state, known_shas) values ($1,$2)",
+      [state, commits]
+    );
+  };
+  await assert.rejects(
+    db.query("select store_github_push_history($1)", [["A".repeat(40)]]),
+    /did not round-trip/
+  );
+  await seed("complete", shas);
+  await seed("pending", shas);
+  await seed("complete", shas.slice(0, 63));
+  expect(await execute(compactPushHistoryBatch)).toHaveLength(1);
+  await seed("complete", other);
+  expect(await execute(compactPushHistoryBatch)).toHaveLength(1);
+  expect(await execute(compactPushHistoryBatch)).toHaveLength(0);
+  expect(
+    await execute(
+      sql`select count(*)::int as blocks from github_push_history_blocks`
+    )
+  ).toEqual([{ blocks: 201 }]);
+  const read = async () =>
+    await orm
+      .select({
+        shas: pushHistoryShas,
+        inline: sql<number>`cardinality(${githubPushObservations.knownShas})`,
+        state: githubPushObservations.state,
+      })
+      .from(githubPushObservations);
+  expect(await read()).toEqual(
+    expect.arrayContaining([
+      { shas, inline: 0, state: "complete" },
+      { shas: other, inline: 0, state: "complete" },
+      { shas, inline: 3190, state: "pending" },
+      { shas: shas.slice(0, 63), inline: 63, state: "complete" },
+    ])
+  );
+  await assert.rejects(
+    db.exec(
+      "update github_push_observations set state='pending' where history_blocks is not null"
+    ),
+    /history_blocks/
+  );
+  await db.exec(
+    "delete from github_push_history_blocks where id = (select min(id) from github_push_history_blocks)"
+  );
+  await assert.rejects(
+    db.exec(
+      "select read_github_push_history(history_blocks) from github_push_observations"
+    ),
+    /Missing GitHub push history block/
+  );
+});
+
+test("ref completion, late push evidence and a second worker share one lossless history", async () => {
+  const orm = drizzle(db);
+  const get = spyOn(database, "getDatabase").mockReturnValue(
+    orm as unknown as ReturnType<typeof database.getDatabase>
+  );
+  const [account] = TRACKED_GITHUB_ACCOUNTS;
+  const head = "a".repeat(40);
+  const shas = [...shaList(64), head];
+  try {
+    await seedSparseRefPush();
+    const [repair] = await claimGitHubRefRepairs({ limit: 1 });
+    assert.ok(repair?.active);
+    const source = { commitShas: shas, commits: [] };
+    await completeGitHubRefRepair(repair, source);
+    const completed = async () =>
+      await orm
+        .select({
+          blocks: githubPushObservations.historyBlocks,
+          inline: githubPushObservations.knownShas,
+          shas: pushHistoryShas,
+          state: githubPushObservations.state,
+        })
+        .from(githubPushObservations);
+    const initial = await completed();
+    expect(initial[0]?.blocks).toHaveLength(5);
+    expect(initial[0]?.inline).toEqual([]);
+    expect(initial[0]?.shas).toEqual(shas);
+    const { checkpoint } = await beginGitHubEventPoll(account);
+    const intake = async (commitShas: string[], size: number | null) =>
+      await persistAccountIntake({
+        account,
+        expectedCheckpoint: checkpoint,
+        gap: null,
+        latestEventId: "42",
+        events: [
+          {
+            id: "42",
+            occurredAt: new Date().toISOString(),
+            issue: null,
+            pullRequest: null,
+            push: {
+              before: "0".repeat(40),
+              commitShas,
+              head,
+              pushedBy: account,
+              ref: "refs/heads/main",
+              repository: { id: "1", fullName: "f0rr0/example" },
+              size,
+            },
+          },
+        ],
+      });
+    await assert.rejects(
+      intake([head, ...shaList(1)], null),
+      /Conflicting GitHub push evidence/
+    );
+    await assert.rejects(intake([head], 1), /Conflicting GitHub push evidence/);
+    expect(await completed()).toEqual(initial);
+    await intake(shas, shas.length);
+    expect(await completed()).toEqual([
+      { blocks: null, inline: shas, shas, state: "pending" },
+    ]);
+    const [claim] = await claimGitHubPushObservations(
+      1,
+      TRACKED_GITHUB_ACCOUNTS
+    );
+    expect(claim).toBeDefined();
+    expect(claim.knownShas).toEqual(shas);
+    expect((await completeGitHubPushObservation(claim, source)).stale).toBe(
+      false
+    );
+    expect(await completed()).toEqual(initial);
   } finally {
     get.mockRestore();
   }
