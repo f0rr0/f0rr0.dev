@@ -177,6 +177,7 @@ export const unexpandedRefPush = and(
   isNull(githubPushObservations.historyUntilAt),
   isNull(githubPushObservations.historySinceAt),
   isNull(githubPushObservations.historyProgress),
+  isNull(githubPushObservations.historyBlocks),
   sql`cardinality(${githubPushObservations.knownShas}) = 0`
 );
 

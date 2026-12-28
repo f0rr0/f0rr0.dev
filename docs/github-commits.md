@@ -18,6 +18,24 @@ Three bounded paths converge on repository ID plus commit SHA:
   worker persists complete reachable membership only for projection-relevant
   heads.
 
+Completed push histories of 64 or more commits share blocks of 16 full
+commit IDs by exact byte equality across repositories and branches. A final
+short block preserves the tail. Each observation owns its ordered block IDs
+independently of live branch membership, including commits by untracked
+authors. Keep blocks append-only. A missing block aborts the read, and a
+write must round-trip before replacing the inline list. Claims, partial
+scans and late evidence that reopens a push keep their SHAs inline.
+
+After deploying migration 0036 and the corresponding readers, run
+`bun scripts/compact-push-history.ts` with the application database URL.
+Each batch locks up to 24 completed observations and skips busy rows. Rerun
+after contention or interruption. Verify all eligible rows are converted
+and compare ordered histories before reclaiming dead space. Older readers
+only understand inline lists. Before reverting to them, restore
+`known_shas = public.read_github_push_history(history_blocks)` and set
+`history_blocks = null` together for packed rows, with space for the expansion
+and writers stopped.
+
 Each tracked account token used by polling, ref inventory, or backfill is
 checked against GitHub's immutable numeric `/user.id`. Login is display
 metadata, not identity. Repository visibility is published only after a

@@ -51,6 +51,7 @@ import {
   persistPullRequestSnapshotInTransaction,
 } from "@/lib/github-pull-request-store";
 import type { StoredPullRequestSnapshot } from "@/lib/github-pull-request-store";
+import { completedPushHistory } from "@/lib/github-push-history";
 import { requestGitHubWorkUnitProjection } from "@/lib/github-work-unit-projection-state";
 import {
   pushDue,
@@ -437,7 +438,7 @@ export const completeGitHubPushObservation = async (
     await transaction
       .update(githubPushObservations)
       .set({
-        knownShas: [...source.commitShas],
+        ...completedPushHistory(source.commitShas),
         historyProgress: null,
         completedAt: now,
         errorCode: null,
