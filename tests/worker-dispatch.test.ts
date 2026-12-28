@@ -14,6 +14,7 @@ import {
   checkpointGitHubPushHistory,
   completeGitHubPushObservation,
 } from "../src/lib/github-activity-worker-store";
+import { githubWorkUnitFileFactsFrom } from "../src/lib/github-change-evidence";
 import { TRACKED_GITHUB_ACCOUNTS } from "../src/lib/github-commits-core";
 import {
   advanceUnchangedGitHubHeads,
@@ -23,6 +24,11 @@ import {
   persistGitHubRepositoryRefPage,
 } from "../src/lib/github-commits-store";
 import { GITHUB_REFS_EXECUTION_DURATION_MS } from "../src/lib/github-cron-config";
+import {
+  claimGitHubPatch,
+  restoreGitHubPatch,
+  deferGitHubPatch,
+} from "../src/lib/github-patch-recovery";
 import {
   compactPushHistoryBatch,
   pushHistoryShas,
@@ -93,6 +99,7 @@ beforeAll(async () => {
     create table codex_public_revisions (scope text,revision bigint);
     create table github_public_feed_head (
       id boolean default true,
+      history_initialized_at timestamptz,
       projection_request_token uuid,
       summarizing boolean default false,
       summary_policy_digest text,
@@ -107,7 +114,8 @@ beforeAll(async () => {
       author_login text,
       enrichment_state text default 'complete',
       enrichment_lease_until timestamptz,
-      file_facts_pruned_at timestamptz,
+      file_facts jsonb, file_facts_digest text, committed_at timestamptz default now(),message text default 'message',
+      first_observed_at timestamptz default now(), file_facts_pruned_at timestamptz,
       pr_discovery_state text default 'complete',
       pr_discovery_lease_until timestamptz
     );
@@ -126,7 +134,11 @@ beforeAll(async () => {
       account text,
       state text,
       next_reconcile_at timestamptz,
-      snapshot_id int
+      snapshot_id uuid, repository_id text default 'repo',node_id text default 'pr',
+      number integer default 1, base_sha text default 'base',head_sha text default 'head',changed_files integer default 1,
+      first_observed_at timestamptz default now(),snapshot_observed_at timestamptz,
+      file_facts jsonb, file_facts_complete boolean default true,
+      file_facts_digest text generated always as (encode(sha256(jsonb_send(file_facts)),'hex')) stored
     );
     create table github_repository_inventory_heads (
       account_login text,account_user_id text primary key,completed_at timestamptz,
@@ -163,7 +175,9 @@ beforeAll(async () => {
       primary key(repository_id,ref_name),
       unique(repository_id,ref_name,generation)
     );
-    create table github_work_unit_memberships(logical_repository_id text,logical_sha text);
+    create table github_work_units(id uuid primary key default gen_random_uuid(),repository_id text default 'repo',
+      summary_evaluation_digest text default 'digest', summary_evaluated_digest text default 'digest',activity_day date default current_date);
+    create table github_work_unit_memberships(logical_repository_id text,logical_sha text,work_unit_id uuid,position integer default 0);
     create table github_ref_memberships(
       commit_repository_id text,commit_sha text,
       repository_id text,ref_name text,generation bigint, position int,
@@ -173,7 +187,7 @@ beforeAll(async () => {
     create table github_pull_request_memberships (
       commit_repository_id text,
       commit_sha text,
-      version_id int
+      version_id uuid
     );
     create table github_work_unit_summary_attempts(repository_id text,state text);
     create table github_repositories(
@@ -196,6 +210,14 @@ beforeAll(async () => {
   ]) {
     await db.exec(await Bun.file(`drizzle/${file}.sql`).text());
   }
+  const history = await Bun.file("drizzle/0023_daily_history.sql").text();
+  await db.exec(
+    history.slice(
+      history.indexOf("CREATE FUNCTION record_github_commit_file_digest"),
+      history.indexOf("CREATE FUNCTION protect_github_activity_history")
+    )
+  );
+  await db.exec(await Bun.file("drizzle/0037_patch_retention.sql").text());
 }, 20_000);
 afterAll(async () => {
   await db.close();
@@ -203,7 +225,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await db.exec(`truncate codex_public_revisions,github_repository_inventory_heads,github_account_repository_catalogs,github_account_checkpoints, github_public_feed_head, github_commits,
  github_push_history_blocks,github_push_observations,github_pull_request_signals,github_pull_requests,github_repository_refs,github_ref_generations,
- github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
+ github_work_units,github_work_unit_memberships,github_ref_memberships,github_pull_request_memberships,github_work_unit_summary_attempts,
  github_repositories,github_activity_snapshots,public_page_refreshes;`);
   await db.exec(
     `insert into public_page_refreshes(path,pending,versions) values ('/work',false,'{"githubRevision":"1"}')`
@@ -293,6 +315,7 @@ test("idle workers sweep hourly and notice policy or projection changes", async 
       signals: false,
       prs: false,
       refs: false,
+      patches: false,
       commits: false,
       discovery: false,
     },
@@ -337,42 +360,100 @@ test("scheduled claims agree on expired leases, due retries and paused accounts"
     );
   }
   await db.exec(
-    "insert into github_pull_requests select account,'merged','2026-01-01 00:12Z',1 from github_account_checkpoints"
+    "insert into github_pull_requests select account,'merged','2026-01-01 00:12Z',gen_random_uuid() from github_account_checkpoints"
   );
   expect(await dispatched()).toBe(false);
   expect(await dispatched(12)).toBe(true);
 });
 
-test("a summary protects stored evidence without re-downloading unrelated patches", async () => {
-  await db.exec(`insert into github_commits(sha,author_login,file_facts_pruned_at)
- select i::text,account,now() from generate_series(1,162) i cross join github_account_checkpoints;
- insert into github_pull_requests(snapshot_id) values (1);
- insert into github_pull_request_memberships values ('repo','4',2);`);
+const files = [
+  {
+    filename: "app.ts",
+    additions: 1,
+    deletions: 0,
+    patch: "@@ -0,0 +1 @@\n+code",
+    previousFilename: null,
+    status: "added",
+  },
+];
+const facts = JSON.stringify(githubWorkUnitFileFactsFrom(files));
+const expired = async () => {
+  await db.query(
+    "insert into github_commits(sha,author_login,file_facts) select i::text,account,$1 from generate_series(1,2) i cross join github_account_checkpoints",
+    [facts]
+  );
+  await db.query(
+    "insert into github_pull_requests(account,snapshot_id,file_facts) select account,gen_random_uuid(),$1 from github_account_checkpoints",
+    [facts]
+  );
+  await db.exec(`update github_commits set file_facts_stored_at=now()-interval '31 days';
+    update github_pull_requests set file_facts_stored_at=now()-interval '31 days';
+    update github_public_feed_head set history_initialized_at=now();
+    insert into github_repositories(id,full_name) values ('repo','owner/repo');
+    insert into github_work_units default values;
+    insert into github_work_unit_memberships select repository_id,'1',id from github_work_units;
+    insert into github_ref_memberships values ('repo','2');
+    insert into github_pull_request_memberships select 'repo','1',snapshot_id from github_pull_requests;`);
+};
+const prune = async () =>
+  (await db.query("select cleanup_activity_history() as result")).rows;
+const emptyCleanup = [
+  { result: { commitPatches: 0, pullRequestPatches: 0, cronLogs: 0 } },
+];
+
+test("expiry protects live work, digests and compact facts without re-downloading by membership", async () => {
+  await assert.rejects(prune(), /Initialize saved history/u);
+  await expired();
+  const digests = async () =>
+    (
+      await db.query(
+        "select file_facts_digest from github_commits union all select file_facts_digest from github_pull_requests"
+      )
+    ).rows;
+  const before = await digests();
   for (const state of ["pending", "processing", "retryable"]) {
     await db.query(
       "insert into github_work_unit_summary_attempts values ('repo',$1)",
       [state]
     );
-    expect(
-      (
-        await db.query(
-          "select count(*)::int as n from github_commits where github_commit_evidence_needed(repository_id,sha)"
-        )
-      ).rows
-    ).toEqual([{ n: 162 }]);
-    expect(await dispatched()).toBe(false);
+    expect(await prune()).toEqual(emptyCleanup);
     await db.exec("truncate github_work_unit_summary_attempts");
   }
-  await db.exec(`insert into github_work_unit_memberships values ('repo','1');
- insert into github_ref_memberships values ('repo','2');
- insert into github_pull_request_memberships values ('repo','3',1),('another','5',1);`);
-  expect(await dispatched()).toBe(true);
-  const due = await execute(
-    sql`select sha from github_commits where ${enrichmentDue(new Date())} order by sha`
+  await db.exec(
+    "update github_repositories set projection_request_token=gen_random_uuid()"
   );
-  expect(due).toEqual([{ sha: "1" }, { sha: "2" }, { sha: "3" }]);
-  await db.exec("update github_commits set file_facts_pruned_at=null");
+  expect(await prune()).toEqual(emptyCleanup);
+  await db.exec("update github_repositories set projection_request_token=null");
+  await assert.rejects(
+    db.exec(
+      "update github_pull_requests set file_facts_pruned_at=now(),file_facts='[]'"
+    ),
+    /compact GitHub facts/u
+  );
+  expect(await prune()).toEqual([
+    { result: { commitPatches: 2, pullRequestPatches: 1, cronLogs: 0 } },
+  ]);
+  expect(await prune()).toEqual(emptyCleanup);
+  expect(await digests()).toEqual(before);
+  const compact = {
+    ...githubWorkUnitFileFactsFrom(files)[0],
+    patch: null,
+    patchComplete: false,
+  };
+  for (const table of ["github_commits", "github_pull_requests"]) {
+    expect(
+      (await db.query(`select file_facts from ${table} limit 1`)).rows
+    ).toEqual([{ file_facts: [compact] }]);
+  }
   expect(await dispatched()).toBe(false);
+  expect(
+    await execute(
+      sql`select sha from github_commits where ${enrichmentDue(new Date())}`
+    )
+  ).toEqual([]);
+  await db.exec(
+    "insert into github_commits(sha,author_login) select '4',account from github_account_checkpoints"
+  );
   await db.exec(
     "update github_commits set pr_discovery_state='pending' where sha='4'"
   );
@@ -382,6 +463,137 @@ test("a summary protects stored evidence without re-downloading unrelated patche
   );
   expect(await dispatched()).toBe(false);
   expect(await dispatched(12)).toBe(true);
+});
+
+for (const mode of ["commit", "pr"] as const) {
+  test(`only exact requested ${mode} evidence is restored and receives a fresh retention window`, async () => {
+    const mock = spyOn(database, "getDatabase").mockReturnValue(
+      drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+    );
+    try {
+      await expired();
+      await prune();
+      await db.exec(
+        "update github_work_units set patch_retry_at='2026-01-01 00:12Z'"
+      );
+      if (mode === "pr") {
+        await db.exec(
+          "update github_work_units set patch_snapshot_id=(select snapshot_id from github_pull_requests)"
+        );
+      }
+      expect(await dispatched()).toBe(false);
+      expect(await dispatched(12)).toBe(true);
+      const claim = await claimGitHubPatch(TRACKED_GITHUB_ACCOUNTS, 3);
+      assert.ok(claim);
+      expect(claim.target.kind).toBe(mode);
+      expect(await claimGitHubPatch(TRACKED_GITHUB_ACCOUNTS, 3)).toBeNull();
+      await restoreGitHubPatch(claim, files);
+      expect(
+        (
+          await db.query(
+            "select sha from github_commits where file_facts_pruned_at is null"
+          )
+        ).rows
+      ).toEqual(mode === "commit" ? [{ sha: "1" }] : []);
+      expect(
+        (
+          await db.query(
+            "select file_facts_complete from github_pull_requests where file_facts_pruned_at is null"
+          )
+        ).rows
+      ).toEqual(mode === "pr" ? [{ file_facts_complete: true }] : []);
+      expect(
+        (
+          await db.query(
+            "select patch_retry_at,summary_evaluated_digest from github_work_units"
+          )
+        ).rows
+      ).toEqual([{ patch_retry_at: null, summary_evaluated_digest: null }]);
+      expect(await dispatched()).toBe(true);
+      await db.exec(
+        "update github_repositories set projection_request_token=null;update github_public_feed_head set projection_request_token=null"
+      );
+      expect(await prune()).toEqual(emptyCleanup);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+}
+
+test("a composite summary waits for all its patches and skips expired activity", async () => {
+  const mock = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  try {
+    await expired();
+    await prune();
+    await db.exec(`insert into github_work_unit_memberships select repository_id,'2',id,1 from github_work_units;
+       update github_work_units set patch_retry_at=now()-interval '1 minute',activity_day=current_date-2`);
+    expect(await claimGitHubPatch(TRACKED_GITHUB_ACCOUNTS, 3)).toBeNull();
+    await db.exec(
+      "update github_work_units set patch_retry_at=now()-interval '1 minute',activity_day=current_date"
+    );
+    for (const sha of ["1", "2"]) {
+      const row = await claimGitHubPatch(
+        TRACKED_GITHUB_ACCOUNTS,
+        3,
+        new Date(Date.now() + 1000)
+      );
+      assert.ok(row);
+      expect(row.target).toMatchObject({ kind: "commit", sha });
+      await restoreGitHubPatch(row, files);
+      expect(
+        (
+          await db.query(
+            "select projection_request_token is not null as requested from github_public_feed_head"
+          )
+        ).rows
+      ).toEqual([{ requested: sha === "2" }]);
+    }
+  } finally {
+    mock.mockRestore();
+  }
+});
+
+test("patch recovery rejects stale leases, changed code and exhausted retries", async () => {
+  const mock = spyOn(database, "getDatabase").mockReturnValue(
+    drizzle(db) as unknown as ReturnType<typeof database.getDatabase>
+  );
+  try {
+    await expired();
+    await prune();
+    const claim = async () => {
+      await db.exec(
+        "update github_work_units set patch_retry_at=now()-interval '1 minute'"
+      );
+      const row = await claimGitHubPatch(TRACKED_GITHUB_ACCOUNTS, 3);
+      assert.ok(row);
+      return row;
+    };
+    const stale = await claim();
+    const live = await claim();
+    await restoreGitHubPatch(stale, files);
+    await restoreGitHubPatch(live, [{ ...files[0], filename: "changed.ts" }]);
+    expect(
+      (
+        await db.query(
+          "select sha from github_commits where file_facts_pruned_at is null"
+        )
+      ).rows
+    ).toEqual([]);
+    expect(await dispatched()).toBe(false);
+    for (const n of [1, 2, 3]) {
+      const row = await claim();
+      expect(row.attempt).toBe(n);
+      await deferGitHubPatch(row, null);
+      expect(await claimGitHubPatch(TRACKED_GITHUB_ACCOUNTS, 3)).toBeNull();
+    }
+    expect(
+      (await db.query("select patch_retry_at from github_work_units")).rows
+    ).toEqual([{ patch_retry_at: null }]);
+  } finally {
+    mock.mockRestore();
+  }
 });
 
 test("a changed, deleted or incompletely covered ref wakes the worker", async () => {

@@ -1322,7 +1322,7 @@ export const persistGitHubPullRequestDiff = async (
     }
     const [updated] = await transaction
       .update(githubPullRequests)
-      .set({ fileFacts, fileFactsComplete: true })
+      .set({ fileFacts, fileFactsComplete: true, fileFactsPrunedAt: null })
       .where(
         and(
           eq(githubPullRequests.snapshotId, stored.versionId),

@@ -373,7 +373,7 @@ export const persistPullRequestSnapshotInTransaction = async (
       projectionEvidenceChanged
         ? { snapshotObservedAt: now }
         : {}),
-      ...(evidenceChanged ? { fileFacts: null } : {}),
+      ...(evidenceChanged ? { fileFacts: null, fileFactsPrunedAt: null } : {}),
       fileFactsComplete: storedDiffComplete,
       membershipComplete: storedMembershipComplete,
       mergeSnapshot: state === "merged",

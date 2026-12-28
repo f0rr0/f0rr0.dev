@@ -20,7 +20,10 @@ import {
   githubWorkUnitSummaryAttempts,
   githubWorkUnits,
 } from "@/db/schema";
-import { publishGitHubActivitySnapshots } from "@/lib/github-activity-snapshots";
+import {
+  mutableGitHubDay,
+  publishGitHubActivitySnapshots,
+} from "@/lib/github-activity-snapshots";
 import {
   githubIssueActivityDay,
   PUBLIC_GITHUB_ACTIVITY_DAY_PAGE_SIZE,
@@ -161,6 +164,8 @@ interface LoadedProjectionSnapshot extends GitHubWorkUnitProjectionSnapshot {
   >;
   selectedSummaryEvaluationIdentities: ReadonlySet<string>;
   summaryEvaluationDigests: ReadonlyMap<string, string>;
+  // A null snapshot selects the unit's own commit members.
+  prunedSummaryTargets: ReadonlyMap<string, string | null>;
   summaryEvaluationEvidence: ReadonlyMap<
     string,
     GitHubWorkUnitSummaryEvaluationEvidence
@@ -191,6 +196,7 @@ interface CommitSummaryEvaluationEvidence {
 }
 
 interface PullRequestSummaryEvaluationEvidence {
+  fileFactsPrunedAt: Date | null;
   fileFactsPresent: boolean;
   fileFactsComplete: boolean;
   fileFactsDigest: string | null;
@@ -573,6 +579,12 @@ const requiredHydratedFileFacts = (
   return factsByKey.get(key) ?? null;
 };
 
+// Retention changes the raw cache entry, never the summary evaluation key.
+const rawFileDigest = (digest: string | null, prunedAt: Date | null) =>
+  digest === null
+    ? null
+    : JSON.stringify([digest, prunedAt?.toISOString() ?? null]);
+
 const hydrateSelectedSummaryEvidence = async (
   transaction: GitHubWorkUnitTransaction,
   input: GitHubWorkUnitProjectionInput,
@@ -658,7 +670,10 @@ const hydrateSelectedSummaryEvidence = async (
       );
     }
     return {
-      digest: evidence.fileFactsDigest,
+      digest: rawFileDigest(
+        evidence.fileFactsDigest,
+        evidence.fileFactsPrunedAt
+      ),
       group: evidence.versionId,
       id: evidence.versionId,
       present: evidence.fileFactsPresent,
@@ -906,14 +921,7 @@ const loadProjectionSnapshot = async (
         header.id,
         {
           ...header,
-          // Pruning preserves the original digest while removing patches.
-          digest:
-            header.digest === null
-              ? null
-              : JSON.stringify([
-                  header.digest,
-                  row.fileFactsPrunedAt?.toISOString() ?? null,
-                ]),
+          digest: rawFileDigest(header.digest, row.fileFactsPrunedAt),
           group: header.id,
         },
       ] as const;
@@ -994,6 +1002,7 @@ const loadProjectionSnapshot = async (
       {
         additions: row.additions ?? -1,
         deletions: row.deletions ?? -1,
+        pruned: row.fileFactsPrunedAt !== null,
         fileFactsDigest: checkedDigest(row.fileFactsDigest),
       },
     ])
@@ -1021,6 +1030,7 @@ const loadProjectionSnapshot = async (
       terminalAt: githubPullRequests.terminalAt,
       commitCount: githubPullRequests.commitCount,
       createdAt: githubPullRequests.createdAt,
+      fileFactsPrunedAt: githubPullRequests.fileFactsPrunedAt,
       fileFactsComplete: githubPullRequests.fileFactsComplete,
       fileFactsPresent: sql<boolean>`${githubPullRequests.fileFacts} is not null`,
       fileFactsDigest: githubPullRequests.fileFactsDigest,
@@ -1139,6 +1149,7 @@ const loadProjectionSnapshot = async (
               row.nodeId,
               {
                 fileFactsComplete: row.fileFactsComplete,
+                fileFactsPrunedAt: row.fileFactsPrunedAt,
                 fileFactsPresent: row.fileFactsPresent,
                 fileFactsDigest: checkedDigest(row.fileFactsDigest),
                 versionId: row.versionId,
@@ -1254,6 +1265,26 @@ const loadProjectionSnapshot = async (
     0,
     summaryEvaluationLimit
   );
+  const prunedSummaryTargets = new Map<string, string | null>();
+  for (const unit of selectedSummaryEvaluations) {
+    if (summaryEvaluationEvidence.get(unit.identityKey)?.mode === "net") {
+      const pr =
+        unit.pullRequestNodeId === null
+          ? undefined
+          : pullRequestSummaryEvidenceByNodeId.get(unit.pullRequestNodeId);
+      if (pr !== undefined && pr.fileFactsPrunedAt !== null) {
+        prunedSummaryTargets.set(unit.identityKey, pr.versionId);
+      }
+    } else if (
+      unit.members.some(
+        (member) =>
+          commitSummaryEvidenceByLogicalKey.get(member.logicalKey)?.pruned ===
+          true
+      )
+    ) {
+      prunedSummaryTargets.set(unit.identityKey, null);
+    }
+  }
   const input = await hydrateSelectedSummaryEvidence(
     transaction,
     compactInput,
@@ -1323,6 +1354,7 @@ const loadProjectionSnapshot = async (
     issueDays,
     repositoryContexts,
     summaryEvaluationDigests,
+    prunedSummaryTargets,
     selectedSummaryEvaluationIdentities: selectedSummaryIdentities,
     summaryEvaluationEvidence,
     summaryEvaluationsPending:
@@ -2077,9 +2109,20 @@ const setSummaryInputs = async (
       }
       const eligibleBuild = item.build?.eligible === true ? item.build : null;
       const nextSummaryInputDigest = eligibleBuild?.summaryInputDigest ?? null;
+      const target = snapshot.prunedSummaryTargets.get(
+        item.unit.projected.identityKey
+      );
+      const needsPatches =
+        target !== undefined &&
+        item.build?.eligible === false &&
+        item.build.reason === "patch_unavailable" &&
+        item.unit.projected.activityDay >= mutableGitHubDay(now);
       const [updated] = await transaction
         .update(githubWorkUnits)
         .set({
+          patchRetryAt: needsPatches ? now : null,
+          patchAttempts: 0,
+          patchSnapshotId: needsPatches ? target : null,
           summaryEvaluatedDigest: item.unit.summaryEvaluationDigest,
           summaryInputDigest: nextSummaryInputDigest,
         })
