@@ -131,7 +131,11 @@ const Home = async () => {
         }
       >
         <h1 className="sr-only">{resumeData.person.name}</h1>
-        <p className="text-pretty">{homeIntroduction}</p>
+        <div className="space-y-4 text-pretty">
+          {homeIntroduction.map((paragraph) => (
+            <p key={paragraph}>{paragraph}</p>
+          ))}
+        </div>
 
         <SiteSection
           href={pages.writing.path}

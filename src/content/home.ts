@@ -1,5 +1,9 @@
-export const homeIntroduction =
-  "I’m a full-stack engineer in Mumbai. I build web and mobile products, and more recently, AI applications. My work often starts where the documentation ends.";
+export const homeIntroduction = [
+  "I’m a software engineer based in Mumbai. I’ve spent the last decade building products and leading engineering teams, and somewhere along the way, I became just as interested in how we build software as in the software itself.",
+  "I have a habit of getting curious about how something works and going considerably deeper than I originally intended. That’s taken me from building mobile apps to reverse engineering messaging protocols, taking apart browsers and working on embedded databases.",
+  "These days, I’m building software factories and harnesses for AI agents, with a particular focus on modernising complex enterprise software. I’m interested in how we carry decades of engineering rigour into a world where machines write increasingly large parts of our software.",
+  "I write here about what I’m building, what I’m learning and the occasional rabbit hole.",
+] as const;
 
 export const projectEditorial = {
   "f0rr0.dev": {
