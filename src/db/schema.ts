@@ -191,6 +191,9 @@ export const githubCommits = pgTable(
       mode: "date",
       withTimezone: true,
     }),
+    fileFactsStoredAt: timestamp("file_facts_stored_at", {
+      withTimezone: true,
+    }),
     fileFactsComplete: boolean("file_facts_complete").default(false).notNull(),
     firstObservedAt: timestamp("first_observed_at", {
       mode: "date",
@@ -682,9 +685,13 @@ export const githubPullRequests = pgTable(
     fileFacts: jsonb("file_facts").$type<readonly GitHubWorkUnitFileFact[]>(),
     fileFactsDigest: varchar("file_facts_digest", {
       length: 64,
-    }).generatedAlwaysAs(
-      sql`CASE WHEN "file_facts" IS NULL THEN NULL ELSE encode(sha256(jsonb_send("file_facts")), 'hex') END`
-    ),
+    }),
+    fileFactsPrunedAt: timestamp("file_facts_pruned_at", {
+      withTimezone: true,
+    }),
+    fileFactsStoredAt: timestamp("file_facts_stored_at", {
+      withTimezone: true,
+    }),
     fileFactsComplete: boolean("file_facts_complete").default(false).notNull(),
     membershipComplete: boolean("membership_complete").default(false).notNull(),
     mergeSnapshot: boolean("merge_snapshot").default(false).notNull(),
@@ -1228,6 +1235,9 @@ export const githubWorkUnits = pgTable(
     }).notNull(),
     newestCommitSha: varchar("newest_commit_sha", { length: 40 }).notNull(),
     outcomeDigest: varchar("outcome_digest", { length: 64 }),
+    patchRetryAt: timestamp("patch_retry_at", { withTimezone: true }),
+    patchAttempts: integer("patch_attempts").default(0).notNull(),
+    patchSnapshotId: uuid("patch_snapshot_id"),
     pullRequest: jsonb("pull_request").$type<GitHubPullRequestDisplay>(),
     pullRequestNodeId: varchar("pull_request_node_id", { length: 128 }),
     repositoryId: varchar("repository_id", { length: 32 }).notNull(),
@@ -1242,6 +1252,9 @@ export const githubWorkUnits = pgTable(
     visibility: varchar("visibility", { length: 8 }).notNull(),
   },
   (table) => [
+    index("gh_work_units_patch_due")
+      .on(table.patchRetryAt)
+      .where(sql`${table.patchRetryAt} is not null`),
     uniqueIndex("gh_work_units_identity_unique").on(table.identityKey),
     uniqueIndex("gh_work_units_pr_unique")
       .on(table.pullRequestNodeId)

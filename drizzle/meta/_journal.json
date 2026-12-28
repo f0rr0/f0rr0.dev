@@ -260,6 +260,13 @@
       "when": 1798477069777,
       "tag": "0036_shared_push_history",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1798480323909,
+      "tag": "0037_patch_retention",
+      "breakpoints": true
     }
   ]
 }

@@ -321,7 +321,19 @@ require due work, a pending projection or a policy change. The scheduler
 and worker share a single query for all queues. Each claim rechecks eligibility
 before taking leases. The worker also processes work created by earlier stages
 in the same run. Pending summaries protect stored evidence from cleanup.
-Only current work, ref and PR memberships can request a pruned patch again.
+
+Daily cleanup removes raw commit and PR patches after 30 days in bounded
+batches. It keeps file metadata, original digests and all published activity.
+A restored patch gets a fresh 30-day window. Older rows without a storage
+timestamp use the original commit or PR snapshot observation time.
+
+Only a new summary evaluation for a mutable day that lacks a pruned patch
+can request recovery. Membership alone never triggers enrichment. After
+normal ingestion the worker can recover one commit or exact PR snapshot
+per run, with backoff and at most three attempts per target. The original
+file digest and current evaluation must match before the worker restores
+anything. The final restored patch requests a new evaluation of that unit.
+Unavailable or changed evidence cannot overwrite a saved summary.
 
 Before calling Vercel, Supabase checks for a claimable summary using the same
 UTC limits, historical allowance, and retry rules as the worker. Saved work

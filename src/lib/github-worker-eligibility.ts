@@ -23,6 +23,7 @@ import {
   githubRefGenerations,
   githubRepositories,
   githubRepositoryRefs,
+  githubWorkUnits,
 } from "@/db/schema";
 import { ZERO_SHA } from "@/lib/github-commits-core";
 
@@ -75,22 +76,18 @@ export const signalDue = (now: Clock) =>
   );
 
 export const enrichmentDue = (now: Clock) =>
-  or(
-    queueDue(
-      githubCommits.enrichmentState,
-      githubCommits.enrichmentLeaseUntil,
-      now
-    ),
-    and(
-      eq(githubCommits.enrichmentState, "complete"),
-      isNotNull(githubCommits.fileFactsPrunedAt),
-      // Keep the equality predicates inside EXISTS so PostgreSQL can probe
-      // each membership index instead of materializing all ref memberships.
-      sql`exists (
-        select 1 from public.github_referenced_commits r
-        where r.repository_id = ${githubCommits.repositoryId}
-          and r.sha = ${githubCommits.sha}
-      )`
+  queueDue(
+    githubCommits.enrichmentState,
+    githubCommits.enrichmentLeaseUntil,
+    now
+  );
+
+export const patchDue = (now: Clock) =>
+  and(
+    lte(githubWorkUnits.patchRetryAt, now),
+    eq(
+      githubWorkUnits.summaryEvaluatedDigest,
+      githubWorkUnits.summaryEvaluationDigest
     )
   );
 

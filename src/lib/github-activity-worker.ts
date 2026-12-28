@@ -61,6 +61,11 @@ import {
 import type { TrackedGitHubAccount } from "@/lib/github-commits-core";
 import { persistGitHubCommitReferences } from "@/lib/github-commits-store";
 import {
+  claimGitHubPatch,
+  deferGitHubPatch,
+  restoreGitHubPatch,
+} from "@/lib/github-patch-recovery";
+import {
   checkpointGitHubRefRepair,
   claimGitHubRefRepairs,
   completeGitHubRefDeletion,
@@ -634,6 +639,29 @@ const checkedWorkerScope = (
   };
 };
 
+const recoverPatch = async (context: WorkerContext) => {
+  const claim = await claimGitHubPatch(
+    context.activeAccounts,
+    GITHUB_ACTIVITY_TERMINAL_ATTEMPTS
+  );
+  if (claim === null) {
+    return;
+  }
+  const { target } = claim;
+  const options = { deadlineAt: context.deadlineAt };
+  let files;
+  try {
+    files =
+      target.kind === "commit"
+        ? (await fetchGitHubActivityCommitSource(target, options)).commit.files
+        : (await fetchGitHubPullRequestDiff(target, options)).files;
+  } catch (error) {
+    await deferGitHubPatch(claim, retryAtFrom(error));
+    return;
+  }
+  await restoreGitHubPatch(claim, files);
+};
+
 const processDueQueues = async (
   options: GitHubActivityWorkerOptions,
   context: WorkerContext,
@@ -752,6 +780,15 @@ export const runGitHubActivityWorker = async (
   const overallDeadlineReached = () =>
     workerDeadlineReached(startedAt, maximumDurationMs);
   const stages = await processDueQueues(options, context, due);
+  if (
+    due.patches &&
+    context.hasCredentials &&
+    !scope &&
+    options.includeProjection !== false &&
+    !deadlineReached()
+  ) {
+    await recoverPatch(context);
+  }
   const projection =
     options.includeProjection !== false &&
     (await ensureGitHubWorkUnitProjectionRequest()) !== null

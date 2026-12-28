@@ -9,6 +9,7 @@ import {
   githubPushObservations,
   githubRefGenerations,
   githubRepositoryRefs,
+  githubWorkUnits,
 } from "@/db/schema";
 import { TRACKED_GITHUB_ACCOUNTS } from "@/lib/github-commits-core";
 import { PIPELINE_POLICY_DIGEST } from "@/lib/github-work-unit-projection-state";
@@ -18,6 +19,7 @@ import {
   discoveryDue,
   eligibleRefRepair,
   enrichmentDue,
+  patchDue,
   pullRequestDue,
   pushDue,
   signalDue,
@@ -42,6 +44,7 @@ export interface WorkerQueues {
   signals: boolean;
   prs: boolean;
   refs: boolean;
+  patches: boolean;
   commits: boolean;
   discovery: boolean;
   projection: boolean;
@@ -58,6 +61,7 @@ export const workerQueues = (now: SQL = sql`now()`) => {
         where c.paused is not true
       )
       select array(select login from active_accounts) as accounts,
+        exists(select 1 from public.${githubWorkUnits} where ${patchDue(now)}) as patches,
         extract(minute from ${now} at time zone 'UTC') = 2 as recovery,
         exists (select 1 from public.${githubPublicFeedHead}
           where projection_request_token is not null
@@ -81,5 +85,5 @@ export const workerQueues = (now: SQL = sql`now()`) => {
 
 export const workerDispatchCondition = (now: SQL = sql`now()`) => sql`exists (
   select 1 from (${workerQueues(now)}) queues
-  where recovery or projection or observations or signals or prs or refs or discovery or commits
+  where recovery or patches or projection or observations or signals or prs or refs or discovery or commits
 )`;
